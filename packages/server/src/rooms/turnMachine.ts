@@ -183,6 +183,13 @@ export class TurnMachine {
         this.spotlightPlayerId = connectedPlayerIds[nextIdx];
         return this.spotlightPlayerId;
       }
+      const nextIdx =
+        this.lastSpotlightIndex >= 0
+          ? this.lastSpotlightIndex % connectedPlayerIds.length
+          : 0;
+      this.lastSpotlightIndex = nextIdx;
+      this.spotlightPlayerId = connectedPlayerIds[nextIdx];
+      return this.spotlightPlayerId;
     }
     const nextIdx = (this.lastSpotlightIndex + 1) % connectedPlayerIds.length;
     this.lastSpotlightIndex = nextIdx;

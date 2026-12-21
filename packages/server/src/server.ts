@@ -57,6 +57,12 @@ class SlidingWindowLimiter {
   allow(key: string, limit: number, windowMs: number): boolean {
     const now = Date.now();
     const cutoff = now - windowMs;
+    if (this.buckets.size > 512) {
+      for (const [k, list] of this.buckets) {
+        while (list.length > 0 && list[0] <= cutoff) list.shift();
+        if (list.length === 0) this.buckets.delete(k);
+      }
+    }
     let stamps = this.buckets.get(key);
     if (!stamps) {
       stamps = [];
@@ -70,6 +76,14 @@ class SlidingWindowLimiter {
     }
     stamps.push(now);
     return true;
+  }
+}
+
+function parseRequestPathname(rawUrl: string | undefined): string | null {
+  try {
+    return new URL(rawUrl ?? '/', 'http://127.0.0.1').pathname;
+  } catch {
+    return null;
   }
 }
 
@@ -151,8 +165,14 @@ function createStaticHandler(
       return;
     }
 
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    if (url.pathname === '/healthz') {
+    const pathname = parseRequestPathname(req.url);
+    if (pathname === null) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Bad Request');
+      return;
+    }
+
+    if (pathname === '/healthz') {
       const body = JSON.stringify({
         ok: true,
         rooms: roomManager.roomCount,
@@ -171,7 +191,7 @@ function createStaticHandler(
 
     let decodedPath: string;
     try {
-      decodedPath = decodeURIComponent(url.pathname);
+      decodedPath = decodeURIComponent(pathname);
     } catch {
       res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Bad Request');
@@ -219,7 +239,7 @@ function createStaticHandler(
 export async function createPatchworkServer(
   opts: PatchworkServerOptions = {},
 ): Promise<PatchworkServer> {
-  const host = opts.host ?? process.env.CHAOS_HOST ?? '127.0.0.1';
+  const host = (opts.host ?? process.env.CHAOS_HOST)?.trim() || '127.0.0.1';
   const requestedPort =
     opts.port ?? (process.env.PORT !== undefined ? Number(process.env.PORT) : 3000);
   const generator = opts.generator ?? createGeneratorFromEnv();
@@ -247,16 +267,22 @@ export async function createPatchworkServer(
   });
 
   server.on('upgrade', (req, socket, head) => {
-    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
-    if (url.pathname !== '/ws' && url.pathname !== '/') {
-      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
+    const origin = req.headers.origin;
+    if (!isOriginAllowed(origin, allowedOrigins, allowMissingOrigin)) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
     }
 
-    const origin = req.headers.origin;
-    if (!isOriginAllowed(origin, allowedOrigins, allowMissingOrigin)) {
-      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+    const pathname = parseRequestPathname(req.url);
+    if (pathname === null) {
+      socket.write('HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    if (pathname !== '/ws' && pathname !== '/') {
+      socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
     }
@@ -269,6 +295,9 @@ export async function createPatchworkServer(
   wss.on('connection', (ws, req) => {
     const ip = req.socket.remoteAddress ?? 'unknown';
     let activeConn: ClientConnection | null = null;
+    let wsClosed = false;
+    let admissionInFlight = false;
+    let admissionGen = 0;
     let inputWindowStart = Date.now();
     let inputWindowCount = 0;
 
@@ -280,11 +309,24 @@ export async function createPatchworkServer(
       room?.handleDisconnect(prev);
     };
 
+    const handleAdmissionResult = (gen: number, conn: ClientConnection | null) => {
+      if (!conn) return;
+      if (wsClosed || ws.readyState !== 1 || gen !== admissionGen) {
+        roomManager.getRoom(conn.roomCode)?.handleDisconnect(conn);
+        return;
+      }
+      activeConn = conn;
+    };
+
     ws.on('close', () => {
+      wsClosed = true;
+      admissionGen += 1;
       detachActive();
     });
 
     ws.on('error', () => {
+      wsClosed = true;
+      admissionGen += 1;
       detachActive();
     });
 
@@ -318,11 +360,17 @@ export async function createPatchworkServer(
 
       switch (msg.type) {
         case 'room:create': {
+          if (admissionInFlight) {
+            sendError(ws, 'A room create or join request is already in progress.');
+            return;
+          }
           if (!limiter.allow(`create:${ip}`, limits.createPerMin, 60_000)) {
             sendError(ws, 'Rate limit exceeded for room creation.');
             return;
           }
           detachActive();
+          const gen = ++admissionGen;
+          admissionInFlight = true;
           void roomManager
             .createRoom(ws, {
               playerName: msg.playerName,
@@ -330,26 +378,40 @@ export async function createPatchworkServer(
               mode: msg.mode,
               revealMode: msg.revealMode,
             })
-            .then((conn) => {
-              if (conn) activeConn = conn;
+            .then((conn) => handleAdmissionResult(gen, conn))
+            .catch((err) => {
+              sendError(ws, err instanceof Error ? err.message : 'Failed to create room.');
+            })
+            .finally(() => {
+              if (gen === admissionGen) admissionInFlight = false;
             });
           return;
         }
 
         case 'room:join': {
+          if (admissionInFlight) {
+            sendError(ws, 'A room create or join request is already in progress.');
+            return;
+          }
           if (!limiter.allow(`join:${ip}`, limits.joinPerMin, 60_000)) {
             sendError(ws, 'Rate limit exceeded for joining rooms.');
             return;
           }
           detachActive();
+          const gen = ++admissionGen;
+          admissionInFlight = true;
           void roomManager
             .joinRoom(ws, {
               roomCode: msg.roomCode,
               playerName: msg.playerName,
               reconnectToken: msg.reconnectToken,
             })
-            .then((conn) => {
-              if (conn) activeConn = conn;
+            .then((conn) => handleAdmissionResult(gen, conn))
+            .catch((err) => {
+              sendError(ws, err instanceof Error ? err.message : 'Failed to join room.');
+            })
+            .finally(() => {
+              if (gen === admissionGen) admissionInFlight = false;
             });
           return;
         }
@@ -452,6 +514,10 @@ export async function createPatchworkServer(
 
         case 'layer:retry': {
           if (!activeConn || typeof msg.layerId !== 'string') return;
+          if (!limiter.allow(`prompt:${ip}`, limits.promptPerMin, 60_000)) {
+            sendError(ws, 'Rate limit exceeded for prompt submissions.');
+            return;
+          }
           roomManager.getRoom(activeConn.roomCode)?.handleRetryLayer(activeConn, msg.layerId);
           return;
         }

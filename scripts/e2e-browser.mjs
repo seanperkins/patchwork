@@ -106,25 +106,27 @@ async function assertZeroErrors(session, label) {
   assert.deepEqual(filtered, [], `[${label}] agent-browser reported errors in ${session}: ${stdout}`);
 }
 
-async function getCanvasChecksum(session) {
+async function inspectSandboxSharkPixels(session) {
   return evalJson(
     session,
     `
     const canvas = document.querySelector('#arena');
-    if (!canvas) return null;
+    if (!canvas || canvas.width === 0 || canvas.height === 0) return null;
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
-    const w = canvas.width;
-    const h = canvas.height;
-    const data = ctx.getImageData(0, 0, w, h).data;
-    let hash = 2166136261;
-    let nonZero = 0;
-    for (let i = 0; i < data.length; i += 16) {
-      hash ^= data[i] | (data[i + 1] << 8) | (data[i + 2] << 16);
-      hash = Math.imul(hash, 16777619) >>> 0;
-      if (data[i] + data[i + 1] + data[i + 2] > 40) nonZero++;
+    const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+    let painted = 0;
+    let sharkFillPixels = 0;
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      if (r + g + b > 30) painted++;
+      if (Math.abs(r - 0x1a) <= 4 && Math.abs(g - 0xa8) <= 4 && Math.abs(b - 0xc7) <= 4) {
+        sharkFillPixels++;
+      }
     }
-    return { hash, nonZero, w, h };
+    return { painted, sharkFillPixels, w: canvas.width, h: canvas.height };
     `,
   );
 }
@@ -144,7 +146,6 @@ async function main() {
     log('[e2e] Scenario 1: Exquisite Corpse (Secret Drop, zero-reload, sandboxed canvas, reveal, refresh)');
     await openAndReady(tabA, baseUrl);
 
-    // Create room in Tab A
     await evalJson(
       tabA,
       `
@@ -168,7 +169,6 @@ async function main() {
     );
     log(`[e2e] Room created: ${roomCode}`);
 
-    // Tab B joins via invite URL /?room=CODE
     await openAndReady(tabB, `${baseUrl}/?room=${roomCode}`);
 
     await evalJson(
@@ -189,7 +189,6 @@ async function main() {
       return aCount === 2 && bCount === 2;
     });
 
-    // Host starts match
     await evalJson(tabA, 'document.querySelector("button.start-match").click(); return true;');
 
     await waitUntil('both tabs enter game screen', async () => {
@@ -198,7 +197,6 @@ async function main() {
       return aLive && bLive;
     });
 
-    // Stamp zero-reload tokens in BOTH tabs and verify null-origin sandboxed iframe
     await evalJson(tabA, 'window.__noReloadToken = "alive-123"; return true;');
     await evalJson(tabB, 'window.__noReloadToken = "alive-123"; return true;');
 
@@ -211,12 +209,16 @@ async function main() {
     );
     assert.equal(sandboxAttr, 'allow-scripts', 'Expected null-origin iframe sandbox="allow-scripts"');
 
-    // Wait a couple ticks and record pre-drop canvas checksum
-    await new Promise((r) => setTimeout(r, 300));
-    const preDropCanvasA = await getCanvasChecksum(tabA);
-    assert.ok(preDropCanvasA && preDropCanvasA.nonZero > 0, 'Canvas should be actively rendering Turn 0 arena');
+    const preDrop = await waitUntil('Turn 0 arena rendered before drop', async () => {
+      const stats = await inspectSandboxSharkPixels(tabA);
+      return stats && stats.painted > 0 ? stats : null;
+    });
+    assert.equal(
+      preDrop.sharkFillPixels,
+      0,
+      'Sandboxed shark #1aa8c7 fill pixels must be absent before mutation drop',
+    );
 
-    // Tab A submits Secret Drop prompt ("laser sharks" renders lanes + patrolling sharks immediately)
     await waitUntil('Tab A prompt input visible', () =>
       evalJson(
         tabA,
@@ -237,7 +239,6 @@ async function main() {
       `,
     );
 
-    // Wait for Secret Drop mutation to land in BOTH tabs
     await waitUntil('Secret Mutation appears in both tabs', async () => {
       const aPill = await evalJson(
         tabA,
@@ -250,32 +251,28 @@ async function main() {
       return aPill === 'Secret Mutation' && bPill === 'Secret Mutation';
     });
 
-    // Verify prompt text is NOT leaked in Tab B before reveal
     const bPromptBeforeReveal = await evalJson(
       tabB,
       'return document.querySelector(".mutation .layer-prompt")?.textContent || null;',
     );
     assert.equal(bPromptBeforeReveal, null, 'Secret Drop prompt must stay hidden before reveal');
 
-    // Verify ZERO page reload in BOTH tabs
     assert.equal(await evalJson(tabA, 'return window.__noReloadToken;'), 'alive-123');
     assert.equal(await evalJson(tabB, 'return window.__noReloadToken;'), 'alive-123');
 
-    // Verify null-origin sandboxed renderer mutated the live canvas pixels!
-    const canvasMutated = await waitUntil(
-      'canvas pixels mutate after sandboxed layer drop',
+    const postDrop = await waitUntil(
+      'sandboxed Laser Sharks #1aa8c7 fill pixels appear on canvas',
       async () => {
-        const post = await getCanvasChecksum(tabA);
-        return post && post.hash !== preDropCanvasA.hash ? post : null;
+        const stats = await inspectSandboxSharkPixels(tabA);
+        return stats && stats.sharkFillPixels >= 50 ? stats : null;
       },
       8000,
       200,
     );
     log(
-      `[e2e] Canvas mutated live without reload (hash ${preDropCanvasA.hash} -> ${canvasMutated.hash})`,
+      `[e2e] Sandboxed render hook painted #1aa8c7 shark pixels without reload (${preDrop.sharkFillPixels} -> ${postDrop.sharkFillPixels})`,
     );
 
-    // Click Reveal in Tab A and verify BOTH tabs reveal "Laser Sharks" + prompt
     await evalJson(
       tabA,
       'document.querySelector(".mutation button.reveal-action").click(); return true;',
@@ -297,14 +294,12 @@ async function main() {
       return aTitle === 'Laser Sharks' && bTitle === 'Laser Sharks' && bPrompt === 'laser sharks';
     });
 
-    // Still zero page reload!
     assert.equal(await evalJson(tabA, 'return window.__noReloadToken;'), 'alive-123');
     assert.equal(await evalJson(tabB, 'return window.__noReloadToken;'), 'alive-123');
 
     await assertZeroErrors(tabA, 'Scenario 1 Tab A');
     await assertZeroErrors(tabB, 'Scenario 1 Tab B');
 
-    // Refresh Tab B and verify automatic reconnectToken recovery!
     const tokenBeforeReload = await evalJson(
       tabB,
       `return sessionStorage.getItem('patchwork:token:${roomCode}');`,
@@ -330,7 +325,6 @@ async function main() {
       return state;
     });
 
-    // Verify room still has exactly 2 seats (Bob reclaimed his exact seat rather than creating a 3rd player!)
     const room = srv.roomManager.getRoom(roomCode);
     assert.ok(room, 'Room should still exist');
     assert.equal(
@@ -344,12 +338,10 @@ async function main() {
     log('[e2e] Scenario 2: Chaos Code wave (simultaneous prompts, atomic drop, zero reload, reveal wave)');
     await openAndReady(tabA, baseUrl);
 
-    // Select Chaos Code mode + Secret Drop reveal, create room
     await evalJson(
       tabA,
       `
       const selects = Array.from(document.querySelectorAll('.room-settings select'));
-      // selects[0] = Arena, selects[1] = Mode, selects[2] = Reveal
       selects[1].value = 'chaos_code';
       selects[1].dispatchEvent(new Event('change', { bubbles: true }));
       selects[2].value = 'secret';
@@ -401,11 +393,9 @@ async function main() {
       return aOpen && bOpen;
     });
 
-    // Stamp zero-reload tokens for Chaos Code wave
     await evalJson(tabA, 'window.__noReloadToken = "wave-456"; return true;');
     await evalJson(tabB, 'window.__noReloadToken = "wave-456"; return true;');
 
-    // Both players submit prompts simultaneously
     await Promise.all([
       evalJson(
         tabA,
@@ -429,18 +419,15 @@ async function main() {
       ),
     ]);
 
-    // Wait for both layers to drop atomically in BOTH tabs
     await waitUntil('both tabs receive 2-layer Chaos Code wave', async () => {
       const aCount = await evalJson(tabA, 'return document.querySelectorAll(".mutation").length;');
       const bCount = await evalJson(tabB, 'return document.querySelectorAll(".mutation").length;');
       return aCount === 2 && bCount === 2;
     });
 
-    // Verify ZERO reload
     assert.equal(await evalJson(tabA, 'return window.__noReloadToken;'), 'wave-456');
     assert.equal(await evalJson(tabB, 'return window.__noReloadToken;'), 'wave-456');
 
-    // Click Reveal Wave in Tab A and verify both titles reveal in Tab B
     await waitUntil('Reveal Wave button visible in Tab A', () =>
       evalJson(
         tabA,

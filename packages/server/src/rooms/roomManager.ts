@@ -1,4 +1,4 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import type WebSocket from 'ws';
 import {
   CAPS,
@@ -104,6 +104,7 @@ interface PlayerSeat {
   reconnectToken: string;
   joinedAt: number;
   connected: boolean;
+  disconnectedAt: number | null;
   conn: ClientConnection | null;
   spotlightGraceTimer: NodeJS.Timeout | null;
   hostGraceTimer: NodeJS.Timeout | null;
@@ -144,7 +145,6 @@ interface PublishRevisionOptions {
   includeSettings?: boolean;
   dropFlash?: boolean;
   sendKeyframe?: boolean;
-  keyframeCues?: TickCues;
   removedLayerId?: string;
   metaUpdateLayerIds?: string[];
   recoveredMessage?: { message: string; quarantinedLayerId?: string };
@@ -230,6 +230,12 @@ function sanitizePlayerName(raw: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function tokensEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+}
+
 function randomHex(bytes: number): string {
   return randomBytes(bytes).toString('hex');
 }
@@ -272,7 +278,12 @@ export class Room {
   private readonly layers: StoredLayer[] = [];
   private readonly checkpoints: RoomCheckpoint[] = [];
   private readonly pendingBanners: BannerCue[] = [];
-  private readonly heldCommits: Array<{ turnId: number; run: () => Promise<void> }> = [];
+  private readonly heldCommits: Array<{
+    turnId: number;
+    abortController: AbortController;
+    allowAbortedSignal?: boolean;
+    run: () => Promise<void>;
+  }> = [];
   private readonly activeRetryLayerIds = new Set<string>();
 
   private mutationQueue: Promise<void> = Promise.resolve();
@@ -382,6 +393,7 @@ export class Room {
       reconnectToken: randomHex(16),
       joinedAt: this.joinOrderSeq++,
       connected: false,
+      disconnectedAt: null,
       conn: null,
       spotlightGraceTimer: null,
       hostGraceTimer: null,
@@ -426,8 +438,18 @@ export class Room {
       pendingDropFlash: false,
     };
     seat.connected = true;
+    seat.disconnectedAt = null;
     seat.conn = conn;
     return conn;
+  }
+
+  private enqueueSafeMutation(
+    fn: () => Promise<void>,
+    onError?: (err: unknown) => void,
+  ): void {
+    void this.enqueueMutation(fn).catch((err) => {
+      onError?.(err);
+    });
   }
 
   private enqueueMutation<T>(fn: () => Promise<T>): Promise<T> {
@@ -674,7 +696,7 @@ export class Room {
     if (opts.sendKeyframe) {
       const snap = this.simHost.getSnapshot();
       this.syncStaticJson(snap.world);
-      const cues = opts.keyframeCues ?? this.drainPendingBannersAsCues();
+      const cues = this.drainPendingBannersAsCues();
       const kfMsg: ServerMessage = {
         type: 'world:keyframe',
         tick: snap.world.tick,
@@ -831,6 +853,90 @@ export class Room {
     });
   }
 
+  private armDisconnectTimersForSeat(seat: PlayerSeat): void {
+    if (this.destroyed || seat.connected) return;
+    const elapsedMs = seat.disconnectedAt !== null ? Math.max(0, Date.now() - seat.disconnectedAt) : 0;
+
+    if (
+      !seat.spotlightGraceTimer &&
+      this.turnMachine.phase === 'plotting' &&
+      this.turnMachine.spotlightPlayerId === seat.id
+    ) {
+      const expectedTurnId = this.turnMachine.turnId;
+      const delayMs = Math.max(0, this.turnMachine.timers.spotlightGraceMs - elapsedMs);
+      seat.spotlightGraceTimer = setTimeout(() => {
+        seat.spotlightGraceTimer = null;
+        if (
+          this.destroyed ||
+          seat.connected ||
+          this.turnMachine.phase !== 'plotting' ||
+          this.turnMachine.turnId !== expectedTurnId ||
+          this.turnMachine.spotlightPlayerId !== seat.id
+        ) {
+          return;
+        }
+        this.startNextPlottingTurn(true);
+      }, delayMs);
+    }
+
+    if (!seat.hostGraceTimer && this.hostId === seat.id) {
+      const delayMs = Math.max(0, this.turnMachine.timers.hostGraceMs - elapsedMs);
+      seat.hostGraceTimer = setTimeout(() => {
+        seat.hostGraceTimer = null;
+        if (this.destroyed || seat.connected || this.hostId !== seat.id) return;
+        const connectedSeats = [...this.seats.values()]
+          .filter((s) => s.connected)
+          .sort((a, b) => a.joinedAt - b.joinedAt);
+        if (connectedSeats.length > 0) {
+          this.hostId = connectedSeats[0].id;
+          this.broadcastPlayers();
+        }
+      }, delayMs);
+    }
+
+    if (!seat.seatHoldTimer) {
+      const delayMs = Math.max(0, this.turnMachine.timers.seatHoldMs - elapsedMs);
+      seat.seatHoldTimer = setTimeout(() => {
+        seat.seatHoldTimer = null;
+        if (this.destroyed || seat.connected) return;
+        this.clearSeatTimers(seat);
+        this.seats.delete(seat.id);
+        if (this.hostId === seat.id) {
+          const connectedSeats = [...this.seats.values()]
+            .filter((s) => s.connected)
+            .sort((a, b) => a.joinedAt - b.joinedAt);
+          if (connectedSeats.length > 0) {
+            this.hostId = connectedSeats[0].id;
+          }
+        }
+        this.enqueueSafeMutation(async () => {
+          if (this.destroyed) return;
+          await this.simHost.removePlayer(seat.id);
+          this.broadcastPlayers();
+        });
+      }, delayMs);
+    }
+  }
+
+  private scheduleEmptyRoomPause(): void {
+    this.turnMachine.pause();
+    if (this.emptyRoomTimer) clearTimeout(this.emptyRoomTimer);
+    this.emptyRoomTimer = setTimeout(() => {
+      this.emptyRoomTimer = null;
+      if (this.getConnectedCount() === 0 && !this.destroyed) {
+        void this.manager.destroyRoom(this.code);
+      }
+    }, this.turnMachine.timers.emptyRoomExpiryMs);
+
+    this.enqueueSafeMutation(async () => {
+      if (this.destroyed || this.getConnectedCount() > 0) return;
+      if (!this.simPaused) {
+        await this.simHost.pause();
+        this.simPaused = true;
+      }
+    });
+  }
+
   async joinPlayer(
     ws: WebSocket,
     rawName: string,
@@ -847,15 +953,10 @@ export class Room {
       return null;
     }
 
-    if (this.emptyRoomTimer) {
-      clearTimeout(this.emptyRoomTimer);
-      this.emptyRoomTimer = null;
-    }
-
     let seat: PlayerSeat | undefined;
     if (typeof reconnectToken === 'string' && reconnectToken.length > 0) {
       for (const candidate of this.seats.values()) {
-        if (candidate.reconnectToken === reconnectToken) {
+        if (tokensEqual(candidate.reconnectToken, reconnectToken)) {
           seat = candidate;
           break;
         }
@@ -874,36 +975,84 @@ export class Room {
       this.clearSeatTimers(seat);
     }
 
+    // Cancel empty-room expiry only after validation succeeds
+    if (this.emptyRoomTimer) {
+      clearTimeout(this.emptyRoomTimer);
+      this.emptyRoomTimer = null;
+    }
+
     if (!this.seats.has(this.hostId)) {
       this.hostId = seat.id;
     }
 
     const conn = this.attachConnection(seat, ws);
+    let joinOk = false;
 
-    await this.enqueueMutation(async () => {
-      if (this.destroyed) return;
-      if (this.simPaused) {
-        await this.simHost.resume();
-        this.simPaused = false;
-        this.turnMachine.resume();
+    try {
+      await this.enqueueMutation(async () => {
+        if (this.destroyed) return;
+        if (this.simPaused) {
+          await this.simHost.resume();
+          this.simPaused = false;
+        }
+        const wasTurnPaused = this.turnMachine.isPaused;
+        if (wasTurnPaused && this.getConnectedCount() > 0) {
+          this.turnMachine.resume();
+        }
+        if (!isReconnect) {
+          await this.simHost.addPlayer({ id: seat.id, name: seat.name, color: seat.color });
+        } else {
+          this.simHost.setInput(seat.id, NEUTRAL_INPUT);
+        }
+
+        // Re-arm grace/hold timers for any other disconnected seats (e.g. solo host who left earlier)
+        for (const other of this.seats.values()) {
+          if (!other.connected) {
+            this.armDisconnectTimersForSeat(other);
+          }
+        }
+
+        if (this.turnMachine.phase === 'plotting' && !this.turnMachine.spotlightPlayerId) {
+          this.startNextPlottingTurn(false);
+        }
+
+        joinOk = true;
+        this.sendJoinedSnapshot(conn, seat);
+        this.broadcastPlayers();
+        if (wasTurnPaused && this.turnMachine.phase !== 'lobby') {
+          this.broadcastPhase();
+        }
+
+        await this.drainHeldCommits();
+      });
+    } catch (err) {
+      if (seat.conn === conn) {
+        seat.connected = false;
+        seat.conn = null;
       }
       if (!isReconnect) {
-        await this.simHost.addPlayer({ id: seat.id, name: seat.name, color: seat.color });
-      } else {
-        this.simHost.setInput(seat.id, NEUTRAL_INPUT);
+        this.clearSeatTimers(seat);
+        this.seats.delete(seat.id);
+        if (this.hostId === seat.id) {
+          const nextHost = [...this.seats.values()]
+            .filter((s) => s.connected)
+            .sort((a, b) => a.joinedAt - b.joinedAt)[0];
+          this.hostId = nextHost?.id ?? '';
+        }
+      } else if (this.getConnectedCount() > 0) {
+        this.armDisconnectTimersForSeat(seat);
       }
-
-      if (this.turnMachine.phase === 'plotting' && !this.turnMachine.spotlightPlayerId) {
-        this.startNextPlottingTurn(false);
+      if (this.getConnectedCount() === 0 && !this.destroyed) {
+        this.scheduleEmptyRoomPause();
       }
+      sendJson(ws, {
+        type: 'room:error',
+        message: err instanceof Error ? err.message : 'Failed to join room.',
+      });
+      return null;
+    }
 
-      this.sendJoinedSnapshot(conn, seat);
-      this.broadcastPlayers();
-
-      await this.drainHeldCommits();
-    });
-
-    return conn;
+    return joinOk ? conn : null;
   }
 
   handleDisconnect(conn: ClientConnection): void {
@@ -912,6 +1061,7 @@ export class Room {
     if (!seat || seat.conn !== conn) return;
 
     seat.connected = false;
+    seat.disconnectedAt = Date.now();
     seat.conn = null;
     this.simHost.setInput(seat.id, NEUTRAL_INPUT);
 
@@ -919,82 +1069,15 @@ export class Room {
 
     if (remainingConnected === 0) {
       // Empty room: clear grace timers that have no target, pause turn timers & SimHost after committing settles
-      this.clearSeatTimers(seat);
-      this.turnMachine.pause();
-
-      if (this.emptyRoomTimer) clearTimeout(this.emptyRoomTimer);
-      this.emptyRoomTimer = setTimeout(() => {
-        this.emptyRoomTimer = null;
-        if (this.getConnectedCount() === 0 && !this.destroyed) {
-          void this.manager.destroyRoom(this.code);
-        }
-      }, this.turnMachine.timers.emptyRoomExpiryMs);
-
-      void this.enqueueMutation(async () => {
-        if (this.destroyed || this.getConnectedCount() > 0) return;
-        if (!this.simPaused) {
-          await this.simHost.pause();
-          this.simPaused = true;
-        }
-      });
+      for (const s of this.seats.values()) {
+        this.clearSeatTimers(s);
+      }
+      this.scheduleEmptyRoomPause();
       return;
     }
 
     this.broadcastPlayers();
-
-    if (
-      this.turnMachine.phase === 'plotting' &&
-      this.turnMachine.spotlightPlayerId === seat.id
-    ) {
-      const expectedTurnId = this.turnMachine.turnId;
-      seat.spotlightGraceTimer = setTimeout(() => {
-        seat.spotlightGraceTimer = null;
-        if (
-          this.destroyed ||
-          seat.connected ||
-          this.turnMachine.phase !== 'plotting' ||
-          this.turnMachine.turnId !== expectedTurnId ||
-          this.turnMachine.spotlightPlayerId !== seat.id
-        ) {
-          return;
-        }
-        this.startNextPlottingTurn(true);
-      }, this.turnMachine.timers.spotlightGraceMs);
-    }
-
-    if (this.hostId === seat.id) {
-      seat.hostGraceTimer = setTimeout(() => {
-        seat.hostGraceTimer = null;
-        if (this.destroyed || seat.connected || this.hostId !== seat.id) return;
-        const connectedSeats = [...this.seats.values()]
-          .filter((s) => s.connected)
-          .sort((a, b) => a.joinedAt - b.joinedAt);
-        if (connectedSeats.length > 0) {
-          this.hostId = connectedSeats[0].id;
-          this.broadcastPlayers();
-        }
-      }, this.turnMachine.timers.hostGraceMs);
-    }
-
-    seat.seatHoldTimer = setTimeout(() => {
-      seat.seatHoldTimer = null;
-      if (this.destroyed || seat.connected) return;
-      this.clearSeatTimers(seat);
-      this.seats.delete(seat.id);
-      if (this.hostId === seat.id) {
-        const connectedSeats = [...this.seats.values()]
-          .filter((s) => s.connected)
-          .sort((a, b) => a.joinedAt - b.joinedAt);
-        if (connectedSeats.length > 0) {
-          this.hostId = connectedSeats[0].id;
-        }
-      }
-      void this.enqueueMutation(async () => {
-        if (this.destroyed) return;
-        await this.simHost.removePlayer(seat.id);
-        this.broadcastPlayers();
-      });
-    }, this.turnMachine.timers.seatHoldMs);
+    this.armDisconnectTimersForSeat(seat);
   }
 
   handleInput(conn: ClientConnection, input: PlayerInput): void {
@@ -1028,7 +1111,7 @@ export class Room {
     const seedChanged = nextSeed !== this.settings.seed;
     this.settings = { seed: nextSeed, mode: nextMode, revealMode: nextReveal };
 
-    void this.enqueueMutation(async () => {
+    this.enqueueSafeMutation(async () => {
       if (this.destroyed) return;
       if (seedChanged) {
         const { stackRevision, timelineEpoch } = await this.simHost.resetRound(
@@ -1052,6 +1135,11 @@ export class Room {
           includeSettings: true,
         });
       }
+    }, (err) => {
+      sendJson(conn.ws, {
+        type: 'room:error',
+        message: err instanceof Error ? err.message : 'Failed to update settings.',
+      });
     });
   }
 
@@ -1135,6 +1223,8 @@ export class Room {
     while (this.heldCommits.length > 0 && !this.simPaused && !this.destroyed) {
       const next = this.heldCommits.shift()!;
       if (next.turnId !== this.turnMachine.turnId) continue;
+      if (next.abortController !== this.activeCookAbort) continue;
+      if (!next.allowAbortedSignal && next.abortController.signal.aborted) continue;
       await next.run();
     }
   }
@@ -1411,6 +1501,9 @@ export class Room {
           gate2Passed = false;
           break;
         }
+        if (signal.aborted || this.destroyed) {
+          return { status: 'fizzled', reason: 'Turn cancelled.' };
+        }
         // IMPORTANT: Do NOT quarantine from preRes.droppedActiveLayerIds!
         const candRes = preRes.results[0];
         if (!candRes || !candRes.ok) {
@@ -1423,6 +1516,10 @@ export class Room {
           break;
         }
         // Stack mutated mid-cook (layer:toggle / layer:remove): re-run Gate 2 on already-generated source!
+      }
+
+      if (signal.aborted || this.destroyed) {
+        return { status: 'fizzled', reason: 'Turn cancelled.' };
       }
 
       if (gate2Passed) {
@@ -1461,130 +1558,188 @@ export class Room {
     this.broadcastPhase();
 
     void (async () => {
-      const result = await this.cookSinglePrompt(sanitizedPrompt, layerId, ac.signal);
-      if (this.destroyed || this.turnMachine.turnId !== expectedTurnId) return;
-      if (this.turnMachine.phase !== 'cooking') return;
+      try {
+        const result = await this.cookSinglePrompt(sanitizedPrompt, layerId, ac.signal);
+        if (
+          this.destroyed ||
+          this.activeCookAbort !== ac ||
+          ac.signal.aborted ||
+          this.turnMachine.turnId !== expectedTurnId ||
+          this.turnMachine.phase !== 'cooking'
+        ) {
+          return;
+        }
 
-      if (result.status === 'rejected') {
-        this.handleExquisiteRejection(authorId, result.reason, expectedTurnId);
-        return;
-      }
-      if (result.status === 'fizzled') {
-        this.handleExquisiteFizzle(authorId, attemptId, result.reason, expectedTurnId);
-        return;
-      }
+        if (result.status === 'rejected') {
+          this.handleExquisiteRejection(authorId, result.reason, expectedTurnId);
+          return;
+        }
+        if (result.status === 'fizzled') {
+          this.handleExquisiteFizzle(authorId, attemptId, result.reason, expectedTurnId);
+          return;
+        }
 
-      const stageAction = async () => {
-        if (this.destroyed || this.turnMachine.turnId !== expectedTurnId) return;
-        if (this.turnMachine.phase !== 'cooking') return;
+        const stageAction = async () => {
+          if (
+            this.destroyed ||
+            this.activeCookAbort !== ac ||
+            ac.signal.aborted ||
+            this.turnMachine.turnId !== expectedTurnId ||
+            this.turnMachine.phase !== 'cooking'
+          ) {
+            return;
+          }
 
-        // If stack mutated since Gate 2 completed, re-verify already-generated code against updated stack
-        if (this.stackRevision !== result.validatedStackRev) {
-          const snap = this.simHost.getSnapshot();
-          const recheck = await this.manager.preFlightPool.validateBatch({
-            baseWorld: snap.world,
-            baseShellState: snap.shellState,
-            activeLayers: this.getActivePreFlightLayers(),
-            candidates: [{ layerId, compiled: result.compiled }],
+          // If stack mutated since Gate 2 completed, re-verify already-generated code against updated stack
+          if (this.stackRevision !== result.validatedStackRev) {
+            const snap = this.simHost.getSnapshot();
+            const recheck = await this.manager.preFlightPool.validateBatch({
+              baseWorld: snap.world,
+              baseShellState: snap.shellState,
+              activeLayers: this.getActivePreFlightLayers(),
+              candidates: [{ layerId, compiled: result.compiled }],
+            });
+            if (
+              this.destroyed ||
+              this.activeCookAbort !== ac ||
+              ac.signal.aborted ||
+              this.turnMachine.turnId !== expectedTurnId ||
+              this.turnMachine.phase !== 'cooking'
+            ) {
+              return;
+            }
+            if (!recheck.results[0]?.ok) {
+              this.handleExquisiteFizzle(
+                authorId,
+                attemptId,
+                recheck.results[0]?.error ?? 'Pre-flight re-check failed after stack change.',
+                expectedTurnId,
+              );
+              return;
+            }
+          }
+
+          if (this.layers.length >= CAPS.MAX_STORED_LAYERS) {
+            this.turnMachine.enterCapReached(this.settings.mode);
+            this.broadcastPhase();
+            return;
+          }
+
+          const batchId = `batch_${this.nextBatchSeq++}`;
+          const preLayersSnapshot = cloneLayerSnapshot(this.layers);
+
+          this.turnMachine.enterCommitting();
+          this.broadcastPhase();
+
+          const stageRes = await this.simHost.stageBatch({
+            batchId,
+            layers: [
+              {
+                layerId,
+                version: 1,
+                serverCode: result.compiled.serverCode,
+              },
+            ],
           });
-          if (!recheck.results[0]?.ok) {
+
+          if (
+            this.destroyed ||
+            this.activeCookAbort !== ac ||
+            this.turnMachine.turnId !== expectedTurnId
+          ) {
+            return;
+          }
+
+          if (!stageRes.ok) {
             this.handleExquisiteFizzle(
               authorId,
               attemptId,
-              recheck.results[0]?.error ?? 'Pre-flight re-check failed after stack change.',
+              stageRes.error,
               expectedTurnId,
+              layerId,
             );
             return;
           }
-        }
 
-        if (this.layers.length >= CAPS.MAX_STORED_LAYERS) {
-          this.turnMachine.enterCapReached(this.settings.mode);
+          this.pushCheckpoint(stageRes.checkpoint, preLayersSnapshot);
+
+          const revealed = this.settings.revealMode === 'open';
+          const stored: StoredLayer = {
+            layerId,
+            version: 1,
+            order: this.layers.length,
+            authorId,
+            authorName,
+            title: result.compiled.meta.title || `Mutation #${this.layers.length + 1}`,
+            summary: result.compiled.meta.summary || '',
+            prompt: sanitizedPrompt,
+            source: result.source,
+            serverCode: result.compiled.serverCode,
+            clientCode: result.compiled.clientCode,
+            enabled: true,
+            status: 'active',
+            revealed,
+            batchId,
+            clientErrorReporters: new Set(),
+          };
+          this.layers.push(stored);
+          this.lastDropBatchId = batchId;
+
+          const snap = this.simHost.getSnapshot();
+          this.publishRevision({
+            stackRevision: stageRes.stackRevision,
+            timelineEpoch: snap.timelineEpoch,
+            effectiveTick: stageRes.effectiveTick,
+            bundleLayerIds: [layerId],
+            dropFlash: true,
+          });
+
+          this.turnMachine.enterDropped(this.settings.revealMode, () => {
+            if (this.destroyed || this.turnMachine.phase !== 'dropped') return;
+            this.revealLayerInternal(layerId, false);
+            this.enterNextActivePhase(true);
+          });
           this.broadcastPhase();
-          return;
+        };
+
+        if (this.simPaused || this.getConnectedCount() === 0) {
+          this.heldCommits.push({ turnId: expectedTurnId, abortController: ac, run: stageAction });
+        } else {
+          await this.enqueueMutation(async () => {
+            if (
+              this.destroyed ||
+              this.activeCookAbort !== ac ||
+              ac.signal.aborted ||
+              this.turnMachine.turnId !== expectedTurnId
+            ) {
+              return;
+            }
+            if (this.simPaused || this.getConnectedCount() === 0) {
+              this.heldCommits.push({
+                turnId: expectedTurnId,
+                abortController: ac,
+                run: stageAction,
+              });
+              return;
+            }
+            await stageAction();
+          });
         }
-
-        const batchId = `batch_${this.nextBatchSeq++}`;
-        const preLayersSnapshot = cloneLayerSnapshot(this.layers);
-
-        this.turnMachine.enterCommitting();
-        this.broadcastPhase();
-
-        const stageRes = await this.simHost.stageBatch({
-          batchId,
-          layers: [
-            {
-              layerId,
-              version: 1,
-              serverCode: result.compiled.serverCode,
-            },
-          ],
-        });
-
-        if (this.destroyed || this.turnMachine.turnId !== expectedTurnId) return;
-
-        if (!stageRes.ok) {
+      } catch (err) {
+        if (
+          !this.destroyed &&
+          this.activeCookAbort === ac &&
+          this.turnMachine.turnId === expectedTurnId &&
+          (this.turnMachine.phase === 'cooking' || this.turnMachine.phase === 'committing')
+        ) {
           this.handleExquisiteFizzle(
             authorId,
             attemptId,
-            stageRes.error,
+            err instanceof Error ? err.message : 'Mutation failed.',
             expectedTurnId,
             layerId,
           );
-          return;
         }
-
-        this.pushCheckpoint(stageRes.checkpoint, preLayersSnapshot);
-
-        const revealed = this.settings.revealMode === 'open';
-        const stored: StoredLayer = {
-          layerId,
-          version: 1,
-          order: this.layers.length,
-          authorId,
-          authorName,
-          title: result.compiled.meta.title || `Mutation #${this.layers.length + 1}`,
-          summary: result.compiled.meta.summary || '',
-          prompt: sanitizedPrompt,
-          source: result.source,
-          serverCode: result.compiled.serverCode,
-          clientCode: result.compiled.clientCode,
-          enabled: true,
-          status: 'active',
-          revealed,
-          batchId,
-          clientErrorReporters: new Set(),
-        };
-        this.layers.push(stored);
-        this.lastDropBatchId = batchId;
-
-        const snap = this.simHost.getSnapshot();
-        this.publishRevision({
-          stackRevision: stageRes.stackRevision,
-          timelineEpoch: snap.timelineEpoch,
-          effectiveTick: stageRes.effectiveTick,
-          bundleLayerIds: [layerId],
-          dropFlash: true,
-        });
-
-        this.turnMachine.enterDropped(this.settings.revealMode, () => {
-          if (this.destroyed || this.turnMachine.phase !== 'dropped') return;
-          this.revealLayerInternal(layerId, false);
-          this.enterNextActivePhase(true);
-        });
-        this.broadcastPhase();
-      };
-
-      if (this.simPaused || this.getConnectedCount() === 0) {
-        this.heldCommits.push({ turnId: expectedTurnId, run: stageAction });
-      } else {
-        await this.enqueueMutation(async () => {
-          if (this.simPaused || this.getConnectedCount() === 0) {
-            this.heldCommits.push({ turnId: expectedTurnId, run: stageAction });
-            return;
-          }
-          await stageAction();
-        });
       }
     })();
   }
@@ -1646,8 +1801,14 @@ export class Room {
       if (fromDeadline) {
         ac.abort();
       }
-      if (this.destroyed || this.turnMachine.turnId !== expectedTurnId) return;
-      if (this.turnMachine.phase !== 'wave_cooking') return;
+      if (
+        this.destroyed ||
+        this.activeCookAbort !== ac ||
+        this.turnMachine.turnId !== expectedTurnId ||
+        this.turnMachine.phase !== 'wave_cooking'
+      ) {
+        return;
+      }
 
       for (const slot of slots) {
         if (slot.status === 'rejected') {
@@ -1682,8 +1843,14 @@ export class Room {
       }
 
       const stageWaveAction = async () => {
-        if (this.destroyed || this.turnMachine.turnId !== expectedTurnId) return;
-        if (this.turnMachine.phase !== 'wave_cooking') return;
+        if (
+          this.destroyed ||
+          this.activeCookAbort !== ac ||
+          this.turnMachine.turnId !== expectedTurnId ||
+          this.turnMachine.phase !== 'wave_cooking'
+        ) {
+          return;
+        }
 
         const snap = this.simHost.getSnapshot();
         const batchRes = await this.manager.preFlightPool.validateBatch({
@@ -1693,8 +1860,14 @@ export class Room {
           candidates: readySlots.map((s) => ({ layerId: s.layerId, compiled: s.compiled })),
         });
 
-        if (this.destroyed || this.turnMachine.turnId !== expectedTurnId) return;
-        if (this.turnMachine.phase !== 'wave_cooking') return;
+        if (
+          this.destroyed ||
+          this.activeCookAbort !== ac ||
+          this.turnMachine.turnId !== expectedTurnId ||
+          this.turnMachine.phase !== 'wave_cooking'
+        ) {
+          return;
+        }
 
         const survivors: Array<WaveCandidateSlot & { source: string; compiled: CompiledLayer }> = [];
         for (let i = 0; i < readySlots.length; i++) {
@@ -1816,20 +1989,49 @@ export class Room {
       };
 
       if (this.simPaused || this.getConnectedCount() === 0) {
-        this.heldCommits.push({ turnId: expectedTurnId, run: stageWaveAction });
-      } else {
-        await this.enqueueMutation(async () => {
-          if (this.simPaused || this.getConnectedCount() === 0) {
-            this.heldCommits.push({ turnId: expectedTurnId, run: stageWaveAction });
-            return;
-          }
-          await stageWaveAction();
+        this.heldCommits.push({
+          turnId: expectedTurnId,
+          abortController: ac,
+          allowAbortedSignal: true,
+          run: stageWaveAction,
         });
+      } else {
+        this.enqueueSafeMutation(
+          async () => {
+            if (
+              this.destroyed ||
+              this.activeCookAbort !== ac ||
+              this.turnMachine.turnId !== expectedTurnId
+            ) {
+              return;
+            }
+            if (this.simPaused || this.getConnectedCount() === 0) {
+              this.heldCommits.push({
+                turnId: expectedTurnId,
+                abortController: ac,
+                allowAbortedSignal: true,
+                run: stageWaveAction,
+              });
+              return;
+            }
+            await stageWaveAction();
+          },
+          () => {
+            if (
+              !this.destroyed &&
+              this.activeCookAbort === ac &&
+              this.turnMachine.turnId === expectedTurnId
+            ) {
+              this.pushBanner('Chaos Wave failed live staging!', '#f43f5e');
+              this.startWavePlotting(true);
+            }
+          },
+        );
       }
     };
 
     this.turnMachine.enterWaveCooking(() => {
-      void finalizeWave(true);
+      void finalizeWave(true).catch(() => undefined);
     });
     this.broadcastPhase();
 
@@ -1851,7 +2053,7 @@ export class Room {
 
     void Promise.allSettled(tasks).then(() => {
       if (!finalized) {
-        void finalizeWave(false);
+        void finalizeWave(false).catch(() => undefined);
       }
     });
   }
@@ -1978,31 +2180,39 @@ export class Room {
       sendJson(conn.ws, { type: 'room:error', message: 'Only the host can toggle layers.' });
       return;
     }
-    void this.enqueueMutation(async () => {
-      if (this.destroyed) return;
-      const layer = this.layers.find((l) => l.layerId === layerId);
-      if (!layer) return;
-      if (layer.status === 'quarantined' && enabled) {
+    this.enqueueSafeMutation(
+      async () => {
+        if (this.destroyed) return;
+        const layer = this.layers.find((l) => l.layerId === layerId);
+        if (!layer) return;
+        if (layer.status === 'quarantined' && enabled) {
+          sendJson(conn.ws, {
+            type: 'room:error',
+            message: 'Quarantined layers must be retried before enabling.',
+          });
+          return;
+        }
+        const res = await this.simHost.toggleLayer(layerId, enabled);
+        if (!res.ok) {
+          sendJson(conn.ws, { type: 'room:error', message: res.error ?? 'Failed to toggle layer.' });
+          return;
+        }
+        layer.enabled = enabled;
+        const snap = this.simHost.getSnapshot();
+        this.publishRevision({
+          stackRevision: res.stackRevision,
+          timelineEpoch: snap.timelineEpoch,
+          effectiveTick: snap.world.tick,
+          metaUpdateLayerIds: [layerId],
+        });
+      },
+      (err) => {
         sendJson(conn.ws, {
           type: 'room:error',
-          message: 'Quarantined layers must be retried before enabling.',
+          message: err instanceof Error ? err.message : 'Failed to toggle layer.',
         });
-        return;
-      }
-      const res = await this.simHost.toggleLayer(layerId, enabled);
-      if (!res.ok) {
-        sendJson(conn.ws, { type: 'room:error', message: res.error ?? 'Failed to toggle layer.' });
-        return;
-      }
-      layer.enabled = enabled;
-      const snap = this.simHost.getSnapshot();
-      this.publishRevision({
-        stackRevision: res.stackRevision,
-        timelineEpoch: snap.timelineEpoch,
-        effectiveTick: snap.world.tick,
-        metaUpdateLayerIds: [layerId],
-      });
-    });
+      },
+    );
   }
 
   handleRemoveLayer(conn: ClientConnection, layerId: string): void {
@@ -2010,28 +2220,36 @@ export class Room {
       sendJson(conn.ws, { type: 'room:error', message: 'Only the host can remove layers.' });
       return;
     }
-    void this.enqueueMutation(async () => {
-      if (this.destroyed) return;
-      const idx = this.layers.findIndex((l) => l.layerId === layerId);
-      if (idx < 0) return;
+    this.enqueueSafeMutation(
+      async () => {
+        if (this.destroyed) return;
+        const idx = this.layers.findIndex((l) => l.layerId === layerId);
+        if (idx < 0) return;
 
-      const res = await this.simHost.removeLayer(layerId);
-      this.layers.splice(idx, 1);
-      for (let i = 0; i < this.layers.length; i++) {
-        this.layers[i].order = i;
-      }
-      const snap = this.simHost.getSnapshot();
-      this.publishRevision({
-        stackRevision: res.stackRevision,
-        timelineEpoch: snap.timelineEpoch,
-        effectiveTick: snap.world.tick,
-        removedLayerId: layerId,
-      });
+        const res = await this.simHost.removeLayer(layerId);
+        this.layers.splice(idx, 1);
+        for (let i = 0; i < this.layers.length; i++) {
+          this.layers[i].order = i;
+        }
+        const snap = this.simHost.getSnapshot();
+        this.publishRevision({
+          stackRevision: res.stackRevision,
+          timelineEpoch: snap.timelineEpoch,
+          effectiveTick: snap.world.tick,
+          removedLayerId: layerId,
+        });
 
-      if (this.turnMachine.phase === 'cap_reached' && this.layers.length < CAPS.MAX_STORED_LAYERS) {
-        this.enterNextActivePhase(true);
-      }
-    });
+        if (this.turnMachine.phase === 'cap_reached' && this.layers.length < CAPS.MAX_STORED_LAYERS) {
+          this.enterNextActivePhase(true);
+        }
+      },
+      (err) => {
+        sendJson(conn.ws, {
+          type: 'room:error',
+          message: err instanceof Error ? err.message : 'Failed to remove layer.',
+        });
+      },
+    );
   }
 
   handleRetryLayer(conn: ClientConnection, layerId: string): void {
@@ -2042,10 +2260,17 @@ export class Room {
       return;
     }
     if (this.activeRetryLayerIds.has(layerId)) return;
+
+    const pre = preScreenPrompt(existing.prompt);
+    if (!pre.ok) {
+      sendJson(conn.ws, { type: 'turn:rejected', reason: pre.reason });
+      return;
+    }
+
     this.activeRetryLayerIds.add(layerId);
 
     const attemptId = `att_${this.nextAttemptSeq++}`;
-    const storedPrompt = existing.prompt;
+    const storedPrompt = pre.sanitized;
     const ac = new AbortController();
     const timer = setTimeout(() => ac.abort(), this.turnMachine.timers.cookTimeoutMs);
 
@@ -2105,6 +2330,15 @@ export class Room {
             metaUpdateLayerIds: [layerId],
           });
         });
+      } catch (err) {
+        if (!this.destroyed) {
+          this.sendToPlayer(conn.playerId, {
+            type: 'turn:fizzled',
+            attemptId,
+            layerId,
+            reason: err instanceof Error ? err.message : 'Layer retry failed.',
+          });
+        }
       } finally {
         clearTimeout(timer);
         this.activeRetryLayerIds.delete(layerId);
@@ -2112,19 +2346,36 @@ export class Room {
     })();
   }
 
+  private countConnectedClientErrorReporters(layer: StoredLayer): number {
+    let count = 0;
+    for (const pid of layer.clientErrorReporters) {
+      if (this.seats.get(pid)?.connected) {
+        count += 1;
+      } else {
+        layer.clientErrorReporters.delete(pid);
+      }
+    }
+    return count;
+  }
+
   handleClientError(conn: ClientConnection, layerId: string, version: number): void {
     const layer = this.layers.find((l) => l.layerId === layerId);
     if (!layer || layer.version !== version || layer.status !== 'active') return;
+    if (!this.seats.get(conn.playerId)?.connected) return;
 
     layer.clientErrorReporters.add(conn.playerId);
     const connectedCount = Math.max(1, this.getConnectedCount());
-    if (layer.clientErrorReporters.size * 2 < connectedCount) return;
+    const activeReporters = this.countConnectedClientErrorReporters(layer);
+    if (activeReporters * 2 < connectedCount) return;
 
     // >= 50% of connected clients reported render failure for this (layerId, version) -> room quarantine
-    void this.enqueueMutation(async () => {
+    this.enqueueSafeMutation(async () => {
       if (this.destroyed) return;
       const target = this.layers.find((l) => l.layerId === layerId);
       if (!target || target.version !== version || target.status !== 'active') return;
+      const liveConnected = Math.max(1, this.getConnectedCount());
+      const liveReporters = this.countConnectedClientErrorReporters(target);
+      if (liveReporters * 2 < liveConnected) return;
 
       const res = await this.simHost.toggleLayer(layerId, false);
       target.enabled = false;
@@ -2148,47 +2399,55 @@ export class Room {
       sendJson(conn.ws, { type: 'room:error', message: 'Only the host can undo.' });
       return;
     }
-    void this.enqueueMutation(async () => {
-      if (this.destroyed) return;
-      const cp = this.checkpoints.pop();
-      if (!cp) {
-        return;
-      }
+    this.enqueueSafeMutation(
+      async () => {
+        if (this.destroyed) return;
+        const cp = this.checkpoints.pop();
+        if (!cp) {
+          return;
+        }
 
-      this.abortActiveCook();
-      this.turnMachine.nextTurnId();
+        this.abortActiveCook();
+        this.turnMachine.nextTurnId();
 
-      const activeRosterInfo = this.getActiveRosterInfo();
-      const activeRosterIds = activeRosterInfo.map((p) => p.id);
-      const { stackRevision, timelineEpoch } = await this.simHost.restoreCheckpoint(
-        cp.simCheckpoint,
-        activeRosterIds,
-        activeRosterInfo,
-      );
+        const activeRosterInfo = this.getActiveRosterInfo();
+        const activeRosterIds = activeRosterInfo.map((p) => p.id);
+        const { stackRevision, timelineEpoch } = await this.simHost.restoreCheckpoint(
+          cp.simCheckpoint,
+          activeRosterIds,
+          activeRosterInfo,
+        );
 
-      this.layers.length = 0;
-      for (let i = 0; i < cp.layersSnapshot.length; i++) {
-        const s = cp.layersSnapshot[i];
-        this.layers.push({
-          ...s,
-          order: i,
-          clientErrorReporters: new Set(),
+        this.layers.length = 0;
+        for (let i = 0; i < cp.layersSnapshot.length; i++) {
+          const s = cp.layersSnapshot[i];
+          this.layers.push({
+            ...s,
+            order: i,
+            clientErrorReporters: new Set(),
+          });
+        }
+
+        const snap = this.simHost.getSnapshot();
+        this.publishRevision({
+          stackRevision,
+          timelineEpoch,
+          effectiveTick: snap.world.tick,
+          bundleLayerIds: this.layers.map((l) => l.layerId),
+          sendKeyframe: true,
         });
-      }
 
-      const snap = this.simHost.getSnapshot();
-      this.publishRevision({
-        stackRevision,
-        timelineEpoch,
-        effectiveTick: snap.world.tick,
-        bundleLayerIds: this.layers.map((l) => l.layerId),
-        sendKeyframe: true,
-      });
-
-      if (this.turnMachine.phase !== 'lobby') {
-        this.enterNextActivePhase(false);
-      }
-    });
+        if (this.turnMachine.phase !== 'lobby') {
+          this.enterNextActivePhase(false);
+        }
+      },
+      (err) => {
+        sendJson(conn.ws, {
+          type: 'room:error',
+          message: err instanceof Error ? err.message : 'Undo failed.',
+        });
+      },
+    );
   }
 
   handleResetRound(conn: ClientConnection): void {
@@ -2196,29 +2455,37 @@ export class Room {
       sendJson(conn.ws, { type: 'room:error', message: 'Only the host can reset the round.' });
       return;
     }
-    void this.enqueueMutation(async () => {
-      if (this.destroyed) return;
-      this.abortActiveCook();
-      this.turnMachine.nextTurnId();
-      this.checkpoints.length = 0;
+    this.enqueueSafeMutation(
+      async () => {
+        if (this.destroyed) return;
+        this.abortActiveCook();
+        this.turnMachine.nextTurnId();
+        this.checkpoints.length = 0;
 
-      const { stackRevision, timelineEpoch } = await this.simHost.resetRound(
-        this.settings.seed,
-        this.getActiveRosterInfo(),
-      );
-      const snap = this.simHost.getSnapshot();
+        const { stackRevision, timelineEpoch } = await this.simHost.resetRound(
+          this.settings.seed,
+          this.getActiveRosterInfo(),
+        );
+        const snap = this.simHost.getSnapshot();
 
-      this.publishRevision({
-        stackRevision,
-        timelineEpoch,
-        effectiveTick: snap.world.tick,
-        sendKeyframe: true,
-      });
+        this.publishRevision({
+          stackRevision,
+          timelineEpoch,
+          effectiveTick: snap.world.tick,
+          sendKeyframe: true,
+        });
 
-      if (this.turnMachine.phase !== 'lobby') {
-        this.enterNextActivePhase(false);
-      }
-    });
+        if (this.turnMachine.phase !== 'lobby') {
+          this.enterNextActivePhase(false);
+        }
+      },
+      (err) => {
+        sendJson(conn.ws, {
+          type: 'room:error',
+          message: err instanceof Error ? err.message : 'Reset round failed.',
+        });
+      },
+    );
   }
 
   handleExportMonster(conn: ClientConnection): void {
@@ -2245,71 +2512,80 @@ export class Room {
 
     // Validate Gate 1 + Gate 2 in isolation FIRST without touching the live room or active turn!
     void (async () => {
-      const compiledRes = await validateAndCompileMonsterImport(
-        snapshot,
-        this.manager.preFlightPool,
-      );
-      if (this.destroyed) return;
-      if (!compiledRes.ok) {
-        this.sendToPlayer(conn.playerId, { type: 'room:error', message: compiledRes.error });
-        return;
-      }
-
-      await this.enqueueMutation(async () => {
-        if (this.destroyed) return;
-        this.abortActiveCook();
-        this.turnMachine.nextTurnId();
-        this.checkpoints.length = 0;
-
-        this.settings = { ...snapshot.settings, seed: snapshot.seed };
-        const importBatchId = `import_${this.nextBatchSeq++}`;
-        const hostName = this.seats.get(this.hostId)?.name ?? 'Host';
-
-        const newLayers: StoredLayer[] = compiledRes.compiledLayers.map((item, idx) => ({
-          layerId: `layer_${this.nextLayerSeq++}`,
-          version: 1,
-          order: idx,
-          authorId: this.hostId,
-          authorName: hostName,
-          title: item.title,
-          summary: item.summary,
-          prompt: item.prompt,
-          source: item.source,
-          serverCode: item.compiled.serverCode,
-          clientCode: item.compiled.clientCode,
-          enabled: item.enabled,
-          status: 'active',
-          revealed: true,
-          batchId: importBatchId,
-          clientErrorReporters: new Set(),
-        }));
-
-        const { stackRevision, timelineEpoch } = await this.simHost.replaceMatch(
-          this.settings.seed,
-          newLayers.map((l) => ({
-            layerId: l.layerId,
-            version: l.version,
-            serverCode: l.serverCode,
-            enabled: l.enabled,
-          })),
-          this.getActiveRosterInfo(),
+      try {
+        const compiledRes = await validateAndCompileMonsterImport(
+          snapshot,
+          this.manager.preFlightPool,
         );
+        if (this.destroyed) return;
+        if (!compiledRes.ok) {
+          this.sendToPlayer(conn.playerId, { type: 'room:error', message: compiledRes.error });
+          return;
+        }
 
-        this.layers.length = 0;
-        this.layers.push(...newLayers);
+        await this.enqueueMutation(async () => {
+          if (this.destroyed) return;
+          this.abortActiveCook();
+          this.turnMachine.nextTurnId();
+          this.checkpoints.length = 0;
 
-        const snap = this.simHost.getSnapshot();
-        this.publishRevision({
-          stackRevision,
-          timelineEpoch,
-          effectiveTick: snap.world.tick,
-          bundleLayerIds: this.layers.map((l) => l.layerId),
-          includeSettings: true,
-          sendKeyframe: true,
+          this.settings = { ...snapshot.settings, seed: snapshot.seed };
+          const importBatchId = `import_${this.nextBatchSeq++}`;
+          const hostName = this.seats.get(this.hostId)?.name ?? 'Host';
+
+          const newLayers: StoredLayer[] = compiledRes.compiledLayers.map((item, idx) => ({
+            layerId: `layer_${this.nextLayerSeq++}`,
+            version: 1,
+            order: idx,
+            authorId: this.hostId,
+            authorName: hostName,
+            title: item.title,
+            summary: item.summary,
+            prompt: item.prompt,
+            source: item.source,
+            serverCode: item.compiled.serverCode,
+            clientCode: item.compiled.clientCode,
+            enabled: item.enabled,
+            status: 'active',
+            revealed: true,
+            batchId: importBatchId,
+            clientErrorReporters: new Set(),
+          }));
+
+          const { stackRevision, timelineEpoch } = await this.simHost.replaceMatch(
+            this.settings.seed,
+            newLayers.map((l) => ({
+              layerId: l.layerId,
+              version: l.version,
+              serverCode: l.serverCode,
+              enabled: l.enabled,
+            })),
+            this.getActiveRosterInfo(),
+          );
+
+          this.layers.length = 0;
+          this.layers.push(...newLayers);
+
+          const snap = this.simHost.getSnapshot();
+          this.publishRevision({
+            stackRevision,
+            timelineEpoch,
+            effectiveTick: snap.world.tick,
+            bundleLayerIds: this.layers.map((l) => l.layerId),
+            includeSettings: true,
+            sendKeyframe: true,
+          });
+
+          this.enterNextActivePhase(false);
         });
-
-        this.enterNextActivePhase(false);
-      });
+      } catch (err) {
+        if (!this.destroyed) {
+          this.sendToPlayer(conn.playerId, {
+            type: 'room:error',
+            message: err instanceof Error ? err.message : 'Import failed.',
+          });
+        }
+      }
     })();
   }
 
