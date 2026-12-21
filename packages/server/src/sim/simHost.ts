@@ -63,7 +63,7 @@ export type StageBatchResult =
 interface PendingRpc {
   resolve: (msg: WorkerToHostMessage) => void;
   reject: (err: Error) => void;
-  kind: 'normal' | 'stage_batch';
+  kind: 'normal' | 'stage_batch' | 'replace_layer';
 }
 
 let cachedSimWorkerCode: string | null = null;
@@ -352,48 +352,6 @@ export class SimHost {
       const culpritIdx = Atomics.load(this.sabView, SAB_ACTIVE_LAYER_IDX);
       await this.killCurrentWorker();
 
-      // Staged setup faults abort without mutating the committed stack
-      if (
-        culpritIdx >= SAB_STAGED_LAYER_OFFSET &&
-        culpritIdx < SAB_STAGED_LAYER_OFFSET + CAPS.MAX_STORED_LAYERS
-      ) {
-        const batchReqId = this.activeStageBatchReqId;
-        this.activeStageBatchReqId = null;
-        const batchRpc = batchReqId !== null ? this.pendingRpcs.get(batchReqId) : undefined;
-        if (batchReqId !== null) this.pendingRpcs.delete(batchReqId);
-
-        for (const [id, rpc] of this.pendingRpcs.entries()) {
-          this.pendingRpcs.delete(id);
-          rpc.reject(new Error(`SimWorker restarted after stalled staged setup: ${reason}`));
-        }
-
-        if (!this.terminated) {
-          try {
-            await this.bootWorker();
-          } catch {
-            // Fall through to fail the staged batch cleanly
-          }
-        }
-        if (batchReqId !== null) {
-          batchRpc?.resolve({
-            type: 'sim:batch_failed',
-            reqId: batchReqId,
-            error: `Staged batch setup stalled (${reason})`,
-          });
-        }
-        return;
-      }
-
-      for (const [id, rpc] of this.pendingRpcs.entries()) {
-        this.pendingRpcs.delete(id);
-        if (rpc.kind === 'stage_batch') {
-          rpc.resolve({ type: 'sim:batch_failed', reqId: id, error: reason });
-        } else {
-          rpc.reject(new Error(`SimWorker restarted during request: ${reason}`));
-        }
-      }
-      this.activeStageBatchReqId = null;
-
       const now = Date.now();
       while (
         this.respawnTimestamps.length > 0 &&
@@ -403,6 +361,86 @@ export class SimHost {
       }
       const exceededMaxRespawns = this.respawnTimestamps.length >= this.maxRespawns;
       this.respawnTimestamps.push(now);
+
+      // Staged setup faults abort without mutating the committed stack (unless respawn cap exceeded)
+      if (
+        !exceededMaxRespawns &&
+        culpritIdx >= SAB_STAGED_LAYER_OFFSET &&
+        culpritIdx < SAB_STAGED_LAYER_OFFSET + CAPS.MAX_STORED_LAYERS
+      ) {
+        const stagedRpcs: Array<{ id: number; rpc: PendingRpc }> = [];
+        for (const [id, rpc] of this.pendingRpcs.entries()) {
+          this.pendingRpcs.delete(id);
+          if (rpc.kind === 'stage_batch' || rpc.kind === 'replace_layer') {
+            stagedRpcs.push({ id, rpc });
+          } else {
+            rpc.reject(new Error(`SimWorker restarted after stalled staged setup: ${reason}`));
+          }
+        }
+        this.activeStageBatchReqId = null;
+
+        if (!this.terminated) {
+          try {
+            await this.bootWorker();
+          } catch {
+            // Fall through to settle staged RPCs cleanly
+          }
+        }
+        for (const { id, rpc } of stagedRpcs) {
+          if (rpc.kind === 'stage_batch') {
+            rpc.resolve({
+              type: 'sim:batch_failed',
+              reqId: id,
+              error: `Staged batch setup stalled (${reason})`,
+            });
+          } else {
+            rpc.resolve({
+              type: 'sim:ack',
+              reqId: id,
+              ok: false,
+              error: `Replacement layer setup stalled (${reason})`,
+              stackRevision: this.stackRevision,
+              timelineEpoch: this.timelineEpoch,
+              world: this.lastWorld!,
+              shellState: this.lastShellState!,
+              layers: this.committedLayers.map((l) => ({
+                layerId: l.layerId,
+                version: l.version,
+                enabled: l.enabled,
+                status: l.status,
+              })),
+            });
+          }
+        }
+        return;
+      }
+
+      for (const [id, rpc] of this.pendingRpcs.entries()) {
+        this.pendingRpcs.delete(id);
+        if (rpc.kind === 'stage_batch') {
+          rpc.resolve({ type: 'sim:batch_failed', reqId: id, error: reason });
+        } else if (rpc.kind === 'replace_layer') {
+          rpc.resolve({
+            type: 'sim:ack',
+            reqId: id,
+            ok: false,
+            error: reason,
+            stackRevision: this.stackRevision,
+            timelineEpoch: this.timelineEpoch,
+            world: this.lastWorld!,
+            shellState: this.lastShellState!,
+            layers: this.committedLayers.map((l) => ({
+              layerId: l.layerId,
+              version: l.version,
+              enabled: l.enabled,
+              status: l.status,
+            })),
+          });
+        } else {
+          rpc.reject(new Error(`SimWorker restarted during request: ${reason}`));
+        }
+      }
+      this.activeStageBatchReqId = null;
 
       let quarantinedLayerId: string | undefined;
       let recoveryMsg: string;
@@ -528,7 +566,7 @@ export class SimHost {
 
   private async sendRpc(
     buildMsg: (reqId: number) => HostToWorkerMessage,
-    kind: 'normal' | 'stage_batch' = 'normal',
+    kind: 'normal' | 'stage_batch' | 'replace_layer' = 'normal',
   ): Promise<WorkerToHostMessage> {
     if (this.recoveringPromise) {
       await this.recoveringPromise;
@@ -677,13 +715,16 @@ export class SimHost {
     serverCode: string,
   ): Promise<{ ok: boolean; stackRevision: number; error?: string }> {
     this.layerCodeRegistry.set(codeKey(layerId, version), serverCode);
-    const res = await this.sendRpc((reqId) => ({
-      type: 'sim:replace_layer',
-      reqId,
-      layerId,
-      version,
-      serverCode,
-    }));
+    const res = await this.sendRpc(
+      (reqId) => ({
+        type: 'sim:replace_layer',
+        reqId,
+        layerId,
+        version,
+        serverCode,
+      }),
+      'replace_layer',
+    );
     if (res.type === 'sim:ack') {
       this.lastWorld = res.world;
       this.lastShellState = res.shellState;

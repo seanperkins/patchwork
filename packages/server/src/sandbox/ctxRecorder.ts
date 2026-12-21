@@ -3,6 +3,13 @@
  * for Gate 2 render pre-flight with zero host JS references crossing the boundary.
  */
 export const QUICKJS_CTX_RECORDER_SOURCE = `
+const _recObjectKeys = Object.keys;
+const _recObjectDefineProperty = Object.defineProperty;
+const _recArrayIsArray = Array.isArray;
+const _recNumberIsFinite = Number.isFinite;
+const _recString = String;
+const _recTwoPi = Math.PI * 2;
+
 function createCtxRecorder(maxOps) {
   let totalOps = 0;
   let overflow = false;
@@ -30,7 +37,7 @@ function createCtxRecorder(maxOps) {
   function check(label) {
     for (let i = 1; i < arguments.length; i++) {
       const v = arguments[i];
-      if (typeof v !== 'number' || !Number.isFinite(v)) {
+      if (typeof v !== 'number' || !_recNumberIsFinite(v)) {
         nonFinite = true;
         if (!nonFiniteReason) nonFiniteReason = 'Non-finite argument in ctx.' + label;
         return false;
@@ -55,7 +62,7 @@ function createCtxRecorder(maxOps) {
     roundRect(x, y, w, h, radii) {
       if (!check('roundRect', x, y, w, h)) return;
       if (radii === undefined) { record(); return; }
-      if (Array.isArray(radii)) {
+      if (_recArrayIsArray(radii)) {
         for (let i = 0; i < radii.length; i++) {
           if (!check('roundRect', radii[i])) return;
         }
@@ -83,7 +90,7 @@ function createCtxRecorder(maxOps) {
       record();
     },
     setLineDash(segments) {
-      if (!Array.isArray(segments)) { nonFinite = true; nonFiniteReason = 'setLineDash expects array'; return; }
+      if (!_recArrayIsArray(segments)) { nonFinite = true; nonFiniteReason = 'setLineDash expects array'; return; }
       for (let i = 0; i < segments.length; i++) {
         if (!check('setLineDash', segments[i])) return;
       }
@@ -91,22 +98,22 @@ function createCtxRecorder(maxOps) {
     }
   };
 
-  const propNames = Object.keys(props);
+  const propNames = _recObjectKeys(props);
   for (let i = 0; i < propNames.length; i++) {
     const key = propNames[i];
-    Object.defineProperty(ctx, key, {
+    _recObjectDefineProperty(ctx, key, {
       enumerable: true,
       get() { return props[key]; },
       set(val) {
         if (numericProps[key]) {
-          if (typeof val !== 'number' || !Number.isFinite(val)) {
+          if (typeof val !== 'number' || !_recNumberIsFinite(val)) {
             nonFinite = true;
             if (!nonFiniteReason) nonFiniteReason = 'Non-finite value for ctx.' + key;
             return;
           }
           props[key] = val;
         } else {
-          props[key] = String(val);
+          props[key] = _recString(val);
         }
         record();
       }
@@ -126,7 +133,7 @@ function createRenderApi(layerState) {
       ctx.save();
       ctx.fillStyle = color;
       ctx.beginPath();
-      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.arc(x, y, r, 0, _recTwoPi);
       ctx.fill();
       ctx.restore();
     },
@@ -146,7 +153,7 @@ function createRenderApi(layerState) {
       ctx.fillStyle = (opts && opts.color) ? opts.color : '#ffffff';
       if (opts && opts.align) ctx.textAlign = opts.align;
       if (opts && opts.baseline) ctx.textBaseline = opts.baseline;
-      ctx.fillText(String(text), x, y);
+      ctx.fillText(_recString(text), x, y);
       ctx.restore();
     },
     drawAvatar(ctx, player) {
@@ -154,7 +161,7 @@ function createRenderApi(layerState) {
       ctx.save();
       ctx.fillStyle = player.color || '#ffffff';
       ctx.beginPath();
-      ctx.arc(player.x, player.y, player.r || 20, 0, Math.PI * 2);
+      ctx.arc(player.x, player.y, player.r || 20, 0, _recTwoPi);
       ctx.fill();
       ctx.restore();
     }

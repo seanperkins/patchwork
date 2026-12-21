@@ -66,33 +66,99 @@ const HARDEN_EVAL_AND_FUNCTION_JS = `
     writable: false,
     configurable: false,
   });
-  const protos = [
-    Object.prototype,
-    Array.prototype,
-    Function.prototype,
-    String.prototype,
-    Number.prototype,
-    Boolean.prototype,
-    RegExp.prototype,
+
+  const freezeTargets = [
+    Object, Array, Function, String, Number, Boolean, RegExp, Math, JSON, Date,
+    Map, Set, WeakMap, WeakSet, Symbol, BigInt, Promise,
+    Error, TypeError, RangeError, SyntaxError, ReferenceError, URIError, EvalError,
+    typeof AggregateError !== 'undefined' ? AggregateError : null,
+    ArrayBuffer, DataView,
+    Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
+    Int32Array, Uint32Array, Float32Array, Float64Array,
+    typeof BigInt64Array !== 'undefined' ? BigInt64Array : null,
+    typeof BigUint64Array !== 'undefined' ? BigUint64Array : null,
+    typeof Reflect !== 'undefined' ? Reflect : null,
+    typeof Proxy !== 'undefined' ? Proxy : null,
+    blocked,
   ];
-  for (let i = 0; i < protos.length; i++) {
-    Object.freeze(protos[i]);
+  const extraProtos = [
+    Object.getPrototypeOf([][Symbol.iterator]()),
+    Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())),
+    Object.getPrototypeOf(''[Symbol.iterator]()),
+    Object.getPrototypeOf((new Map())[Symbol.iterator]()),
+    Object.getPrototypeOf((new Set())[Symbol.iterator]()),
+    Object.getPrototypeOf((function*() {})()),
+    Object.getPrototypeOf(Uint8Array.prototype),
+    Object.getPrototypeOf(Uint8Array),
+  ];
+
+  for (let i = 0; i < ctors.length; i++) {
+    const C = ctors[i];
+    if (C) {
+      try { Object.freeze(C); } catch {}
+      if (C.prototype) { try { Object.freeze(C.prototype); } catch {} }
+    }
   }
+  for (let i = 0; i < freezeTargets.length; i++) {
+    const t = freezeTargets[i];
+    if (!t) continue;
+    if (t.prototype) { try { Object.freeze(t.prototype); } catch {} }
+    try { Object.freeze(t); } catch {}
+  }
+  for (let i = 0; i < extraProtos.length; i++) {
+    if (extraProtos[i]) { try { Object.freeze(extraProtos[i]); } catch {} }
+  }
+
+  const globalKeys = Object.getOwnPropertyNames(globalThis);
+  for (let i = 0; i < globalKeys.length; i++) {
+    const k = globalKeys[i];
+    const desc = Object.getOwnPropertyDescriptor(globalThis, k);
+    if (!desc || !desc.configurable) continue;
+    try {
+      if ('value' in desc) {
+        Object.defineProperty(globalThis, k, {
+          value: desc.value,
+          enumerable: desc.enumerable,
+          writable: false,
+          configurable: false,
+        });
+      } else {
+        Object.defineProperty(globalThis, k, {
+          get: desc.get,
+          set: desc.set,
+          enumerable: desc.enumerable,
+          configurable: false,
+        });
+      }
+    } catch {}
+  }
+  try { Object.freeze(globalThis); } catch {}
 })();
 `;
 
 const BOOTSTRAP_HARNESS_JS = `
 (function() {
-  const layers = Object.create(null);
+  const _JSONParse = JSON.parse;
+  const _JSONStringify = JSON.stringify;
+  const _ObjectKeys = Object.keys;
+  const _ObjectCreate = Object.create;
+  const _ArrayIsArray = Array.isArray;
+  const _NumberIsFinite = Number.isFinite;
+  const _MathImul = Math.imul;
+  const _String = String;
+  const _call = Function.prototype.call;
+  const _charCodeAt = String.prototype.charCodeAt;
+
+  const layers = _ObjectCreate(null);
   let baseWorld = null;
   let baseSeed = 0x50415443;
-  const prngStates = Object.create(null);
+  const prngStates = _ObjectCreate(null);
   let idSeq = 0;
 
   function hashString(str, seed) {
     let h = seed >>> 0;
     for (let i = 0; i < str.length; i++) {
-      h = Math.imul(h ^ str.charCodeAt(i), 2654435761) >>> 0;
+      h = _MathImul(h ^ _call.call(_charCodeAt, str, i), 2654435761) >>> 0;
     }
     return h || 1;
   }
@@ -103,21 +169,21 @@ const BOOTSTRAP_HARNESS_JS = `
       a = hashString(layerId, baseSeed);
     }
     a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    let t = _MathImul(a ^ (a >>> 15), 1 | a);
+    t = (t + _MathImul(t ^ (t >>> 7), 61 | t)) ^ t;
     prngStates[layerId] = a;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   }
 
   function cloneVal(v) {
     if (v === null || typeof v !== 'object') return v;
-    if (Array.isArray(v)) {
+    if (_ArrayIsArray(v)) {
       const out = new Array(v.length);
       for (let i = 0; i < v.length; i++) out[i] = cloneVal(v[i]);
       return out;
     }
     const out = {};
-    const keys = Object.keys(v);
+    const keys = _ObjectKeys(v);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
       out[k] = cloneVal(v[k]);
@@ -126,14 +192,14 @@ const BOOTSTRAP_HARNESS_JS = `
   }
 
   function checkFiniteArg(val) {
-    return typeof val === 'number' && Number.isFinite(val);
+    return typeof val === 'number' && _NumberIsFinite(val);
   }
 
   function setWorld(worldJson, seedVal) {
-    baseWorld = JSON.parse(worldJson);
+    baseWorld = _JSONParse(worldJson);
     if (typeof seedVal === 'number') {
       baseSeed = seedVal >>> 0;
-      const keys = Object.keys(prngStates);
+      const keys = _ObjectKeys(prngStates);
       for (let i = 0; i < keys.length; i++) delete prngStates[keys[i]];
     }
   }
@@ -148,28 +214,28 @@ const BOOTSTRAP_HARNESS_JS = `
     const present = [];
     const hooks = ['setup', 'beforeMove', 'update', 'cleanup'];
     for (let i = 0; i < hooks.length; i++) {
-      if (typeof layers[layerId][hooks[i]] === 'function') present.push(hooks[i]);
+      if (typeof layers[layerId][hooks[i]] === 'function') present[present.length] = hooks[i];
     }
-    return JSON.stringify(present);
+    return _JSONStringify(present);
   }
 
   function runHook(layerId, hookName, dt, inputsJson) {
     const mod = layers[layerId];
     if (!mod || typeof mod[hookName] !== 'function') {
-      return JSON.stringify({ ok: true, skipped: true, commands: [] });
+      return _JSONStringify({ ok: true, skipped: true, commands: [] });
     }
     if (!baseWorld) {
-      return JSON.stringify({ ok: false, error: 'World snapshot not initialized', commands: [] });
+      return _JSONStringify({ ok: false, error: 'World snapshot not initialized', commands: [] });
     }
 
     const view = cloneVal(baseWorld);
     if (!view.state[layerId] || typeof view.state[layerId] !== 'object') {
       view.state[layerId] = {};
     }
-    const origStateStr = JSON.stringify(view.state[layerId]);
+    const origStateStr = _JSONStringify(view.state[layerId]);
 
-    const origPlayers = Object.create(null);
-    const pKeys = Object.keys(view.players);
+    const origPlayers = _ObjectCreate(null);
+    const pKeys = _ObjectKeys(view.players);
     for (let i = 0; i < pKeys.length; i++) {
       const pid = pKeys[i];
       const p = view.players[pid];
@@ -179,11 +245,11 @@ const BOOTSTRAP_HARNESS_JS = `
         vx: p.vx,
         vy: p.vy,
         facing: p.facing,
-        tagsStr: JSON.stringify(p.tags || {}),
+        tagsStr: _JSONStringify(p.tags || {}),
       };
     }
 
-    const origOwned = Object.create(null);
+    const origOwned = _ObjectCreate(null);
     for (let i = 0; i < view.entities.length; i++) {
       const e = view.entities[i];
       if (e.layerId === layerId) {
@@ -194,7 +260,7 @@ const BOOTSTRAP_HARNESS_JS = `
           vy: e.vy,
           angle: e.angle,
           color: e.color,
-          dataStr: JSON.stringify(e.data || {}),
+          dataStr: _JSONStringify(e.data || {}),
           ref: e,
         };
       }
@@ -202,6 +268,10 @@ const BOOTSTRAP_HARNESS_JS = `
 
     const commands = [];
     let nonFiniteError = null;
+
+    function pushCmd(entry) {
+      commands[commands.length] = entry;
+    }
 
     function flagNonFinite(msg) {
       if (!nonFiniteError) nonFiniteError = msg;
@@ -228,82 +298,82 @@ const BOOTSTRAP_HARNESS_JS = `
       spawn(partial) {
         const id = 'e_' + layerId + '_' + view.tick + '_' + (++idSeq);
         checkOptionalFiniteObj(partial, ['x', 'y', 'vx', 'vy', 'r', 'w', 'h', 'angle', 'ttl'], 'spawn');
-        commands.push({ cmd: 'spawn', id, entity: partial });
+        pushCmd({ cmd: 'spawn', id, entity: partial });
         return id;
       },
       despawn(entityId) {
-        commands.push({ cmd: 'despawn', id: String(entityId) });
+        pushCmd({ cmd: 'despawn', id: _String(entityId) });
       },
       addSurface(partial) {
         const id = 's_' + layerId + '_' + view.tick + '_' + (++idSeq);
         checkOptionalFiniteObj(partial, ['x', 'y', 'w', 'h'], 'addSurface');
-        commands.push({ cmd: 'addSurface', id, surface: partial });
+        pushCmd({ cmd: 'addSurface', id, surface: partial });
         return id;
       },
       removeSurface(surfaceId) {
-        commands.push({ cmd: 'removeSurface', id: String(surfaceId) });
+        pushCmd({ cmd: 'removeSurface', id: _String(surfaceId) });
       },
       setArenaMod(partial) {
         checkOptionalFiniteObj(partial, ['gravity', 'drag'], 'setArenaMod');
-        commands.push({ cmd: 'setArenaMod', mod: partial });
+        pushCmd({ cmd: 'setArenaMod', mod: partial });
       },
       clearArenaMod() {
-        commands.push({ cmd: 'clearArenaMod' });
+        pushCmd({ cmd: 'clearArenaMod' });
       },
       setPlayerMod(playerId, partial) {
         checkOptionalFiniteObj(partial, ['speedMult', 'radiusMult'], 'setPlayerMod');
-        commands.push({ cmd: 'setPlayerMod', playerId: String(playerId), mod: partial });
+        pushCmd({ cmd: 'setPlayerMod', playerId: _String(playerId), mod: partial });
       },
       clearPlayerMod(playerId) {
-        commands.push({ cmd: 'clearPlayerMod', playerId: playerId !== undefined ? String(playerId) : undefined });
+        pushCmd({ cmd: 'clearPlayerMod', playerId: playerId !== undefined ? _String(playerId) : undefined });
       },
       setHud(key, text, color, align) {
-        commands.push({ cmd: 'setHud', key: String(key), text, color, align });
+        pushCmd({ cmd: 'setHud', key: _String(key), text, color, align });
       },
       clearHud(key) {
-        commands.push({ cmd: 'clearHud', key: String(key) });
+        pushCmd({ cmd: 'clearHud', key: _String(key) });
       },
       emit(eventType, payload) {
-        commands.push({ cmd: 'emit', eventType: String(eventType), payload });
+        pushCmd({ cmd: 'emit', eventType: _String(eventType), payload });
       },
       sfx(spec) {
-        commands.push({ cmd: 'sfx', spec });
+        pushCmd({ cmd: 'sfx', spec });
       },
       particles(x, y, opts) {
         if (!checkFiniteArg(x) || !checkFiniteArg(y)) flagNonFinite('Non-finite particles coordinates');
         checkOptionalFiniteObj(opts, ['count', 'speed', 'spread', 'size', 'life'], 'particles');
-        commands.push({ cmd: 'particles', x, y, opts });
+        pushCmd({ cmd: 'particles', x, y, opts });
       },
       shake(intensity, ms) {
         if (!checkFiniteArg(intensity) || !checkFiniteArg(ms)) flagNonFinite('Non-finite shake arguments');
-        commands.push({ cmd: 'shake', intensity, ms });
+        pushCmd({ cmd: 'shake', intensity, ms });
       },
       banner(text, color) {
-        commands.push({ cmd: 'banner', text, color });
+        pushCmd({ cmd: 'banner', text, color });
       },
       damage(playerId, amount, sourceId) {
         if (!checkFiniteArg(amount)) flagNonFinite('Non-finite api.damage amount');
-        commands.push({ cmd: 'damage', playerId: String(playerId), amount, sourceId: sourceId ?? null });
+        pushCmd({ cmd: 'damage', playerId: _String(playerId), amount, sourceId: sourceId ?? null });
       },
       heal(playerId, amount) {
         if (!checkFiniteArg(amount)) flagNonFinite('Non-finite api.heal amount');
-        commands.push({ cmd: 'heal', playerId: String(playerId), amount });
+        pushCmd({ cmd: 'heal', playerId: _String(playerId), amount });
       },
       score(playerId, delta) {
         if (!checkFiniteArg(delta)) flagNonFinite('Non-finite api.score delta');
-        commands.push({ cmd: 'score', playerId: String(playerId), delta });
+        pushCmd({ cmd: 'score', playerId: _String(playerId), delta });
       },
       playersInRadius(x, y, r) {
         if (!checkFiniteArg(x) || !checkFiniteArg(y) || !checkFiniteArg(r) || r < 0) return [];
         const rSq = r * r;
         const hits = [];
-        const ids = Object.keys(view.players);
+        const ids = _ObjectKeys(view.players);
         for (let i = 0; i < ids.length; i++) {
           const p = view.players[ids[i]];
           if (!p || !p.alive) continue;
           const dx = p.x - x;
           const dy = p.y - y;
-          if (dx * dx + dy * dy <= rSq) hits.push(p);
+          if (dx * dx + dy * dy <= rSq) hits[hits.length] = p;
         }
         return hits;
       },
@@ -312,8 +382,8 @@ const BOOTSTRAP_HARNESS_JS = `
       },
     };
 
-    const inputs = inputsJson ? JSON.parse(inputsJson) : {};
-    const origInputsStr = hookName === 'beforeMove' ? JSON.stringify(inputs) : '';
+    const inputs = inputsJson ? _JSONParse(inputsJson) : {};
+    const origInputsStr = hookName === 'beforeMove' ? _JSONStringify(inputs) : '';
 
     if (hookName === 'setup' || hookName === 'cleanup') {
       mod[hookName](view, api);
@@ -322,11 +392,11 @@ const BOOTSTRAP_HARNESS_JS = `
     }
 
     if (nonFiniteError) {
-      return JSON.stringify({ ok: false, nonFinite: true, error: nonFiniteError, commands: [] });
+      return _JSONStringify({ ok: false, nonFinite: true, error: nonFiniteError, commands: [] });
     }
 
     const finalState = api.state !== undefined ? api.state : view.state[layerId];
-    const finalStateStr = JSON.stringify(finalState);
+    const finalStateStr = _JSONStringify(finalState);
     const stateChanged = finalStateStr !== origStateStr;
 
     let playerDeltas = null;
@@ -336,7 +406,7 @@ const BOOTSTRAP_HARNESS_JS = `
       if (!p || typeof p !== 'object') continue;
       const orig = origPlayers[pid];
       if (!checkFiniteArg(p.x) || !checkFiniteArg(p.y) || !checkFiniteArg(p.vx) || !checkFiniteArg(p.vy) || !checkFiniteArg(p.facing)) {
-        return JSON.stringify({ ok: false, nonFinite: true, error: 'Non-finite player numeric field for ' + pid, commands: [] });
+        return _JSONStringify({ ok: false, nonFinite: true, error: 'Non-finite player numeric field for ' + pid, commands: [] });
       }
       const delta = {};
       let changed = false;
@@ -345,7 +415,7 @@ const BOOTSTRAP_HARNESS_JS = `
       if (p.vx !== orig.vx) { delta.vx = p.vx; changed = true; }
       if (p.vy !== orig.vy) { delta.vy = p.vy; changed = true; }
       if (p.facing !== orig.facing) { delta.facing = p.facing; changed = true; }
-      const tagsStr = JSON.stringify(p.tags);
+      const tagsStr = _JSONStringify(p.tags);
       if (tagsStr !== orig.tagsStr) { delta.tags = p.tags; changed = true; }
       if (changed) {
         if (!playerDeltas) playerDeltas = {};
@@ -354,13 +424,13 @@ const BOOTSTRAP_HARNESS_JS = `
     }
 
     let ownedEntityDeltas = null;
-    const ownedIds = Object.keys(origOwned);
+    const ownedIds = _ObjectKeys(origOwned);
     for (let i = 0; i < ownedIds.length; i++) {
       const eid = ownedIds[i];
       const orig = origOwned[eid];
       const e = orig.ref;
       if (!checkFiniteArg(e.x) || !checkFiniteArg(e.y) || !checkFiniteArg(e.vx) || !checkFiniteArg(e.vy) || !checkFiniteArg(e.angle)) {
-        return JSON.stringify({ ok: false, nonFinite: true, error: 'Non-finite entity numeric field for ' + eid, commands: [] });
+        return _JSONStringify({ ok: false, nonFinite: true, error: 'Non-finite entity numeric field for ' + eid, commands: [] });
       }
       const delta = { id: eid };
       let changed = false;
@@ -370,28 +440,27 @@ const BOOTSTRAP_HARNESS_JS = `
       if (e.vy !== orig.vy) { delta.vy = e.vy; changed = true; }
       if (e.angle !== orig.angle) { delta.angle = e.angle; changed = true; }
       if (e.color !== orig.color) { delta.color = e.color; changed = true; }
-      const dataStr = JSON.stringify(e.data);
+      const dataStr = _JSONStringify(e.data);
       if (dataStr !== orig.dataStr) { delta.data = e.data; changed = true; }
       if (changed) {
         if (!ownedEntityDeltas) ownedEntityDeltas = [];
-        ownedEntityDeltas.push(delta);
+        ownedEntityDeltas[ownedEntityDeltas.length] = delta;
       }
     }
 
     let finalInputs = undefined;
     if (hookName === 'beforeMove') {
-      const nextInputsStr = JSON.stringify(inputs);
+      const nextInputsStr = _JSONStringify(inputs);
       if (nextInputsStr !== origInputsStr) {
-        // Validate finite aimX/aimY before JSON.stringify drops NaN
-        const inpIds = Object.keys(inputs);
+        const inpIds = _ObjectKeys(inputs);
         for (let i = 0; i < inpIds.length; i++) {
           const inp = inputs[inpIds[i]];
           if (inp && typeof inp === 'object') {
             if (inp.aimX !== undefined && !checkFiniteArg(inp.aimX)) {
-              return JSON.stringify({ ok: false, nonFinite: true, error: 'Non-finite inputs.aimX', commands: [] });
+              return _JSONStringify({ ok: false, nonFinite: true, error: 'Non-finite inputs.aimX', commands: [] });
             }
             if (inp.aimY !== undefined && !checkFiniteArg(inp.aimY)) {
-              return JSON.stringify({ ok: false, nonFinite: true, error: 'Non-finite inputs.aimY', commands: [] });
+              return _JSONStringify({ ok: false, nonFinite: true, error: 'Non-finite inputs.aimY', commands: [] });
             }
           }
         }
@@ -409,7 +478,7 @@ const BOOTSTRAP_HARNESS_JS = `
     if (ownedEntityDeltas) out.ownedEntityDeltas = ownedEntityDeltas;
     if (finalInputs !== undefined) out.inputs = finalInputs;
 
-    return JSON.stringify(out);
+    return _JSONStringify(out);
   }
 
   return { setWorld, unloadLayer, registerLayerExports, runHook };
@@ -418,13 +487,16 @@ const BOOTSTRAP_HARNESS_JS = `
 
 const RENDER_HARNESS_JS = `
 (function() {
+  const _JSONParse = JSON.parse;
+  const _JSONStringify = JSON.stringify;
+  const _ObjectKeys = Object.keys;
   ${QUICKJS_CTX_RECORDER_SOURCE}
   return function runRenderModule(mod, worldJson, layerId, maxOps) {
-    const world = JSON.parse(worldJson);
+    const world = _JSONParse(worldJson);
     const layerState = world.layerState || {};
     delete world.layerState;
     const local = {
-      playerId: Object.keys(world.players)[0] || '',
+      playerId: _ObjectKeys(world.players)[0] || '',
       time: world.time || 0,
       dt: 1 / 30,
       width: world.arena ? world.arena.width : 1200,
@@ -440,7 +512,7 @@ const RENDER_HARNESS_JS = `
     if (typeof mod.render === 'function') {
       mod.render(rec.ctx, world, local, api);
     }
-    return JSON.stringify(rec.getStats());
+    return _JSONStringify(rec.getStats());
   };
 })();
 `;
@@ -653,11 +725,13 @@ export class QuickJsSandbox {
     let idHandle: QuickJSHandle | undefined;
     try {
       idHandle = this.vm.newString(layerId);
-      const regRes = this.vm.callFunction(
-        this.registerLayerFn,
-        this.vm.undefined,
-        idHandle,
-        exportsHandle,
+      const { result: regRes } = this.withInterrupt(timeoutMs, () =>
+        this.vm.callFunction(
+          this.registerLayerFn,
+          this.vm.undefined,
+          idHandle!,
+          exportsHandle,
+        ),
       );
       idHandle.dispose();
       idHandle = undefined;
@@ -705,7 +779,9 @@ export class QuickJsSandbox {
     this.loadedSources.delete(layerId);
     this.layerHooks.delete(layerId);
     const idHandle = this.vm.newString(layerId);
-    const res = this.vm.callFunction(this.unloadLayerFn, this.vm.undefined, idHandle);
+    const { result: res } = this.withInterrupt(50, () =>
+      this.vm.callFunction(this.unloadLayerFn, this.vm.undefined, idHandle),
+    );
     idHandle.dispose();
     if (res.error) res.error.dispose();
     else res.value.dispose();
@@ -714,7 +790,9 @@ export class QuickJsSandbox {
   private injectWorldJson(worldJson: string, rngSeed?: number): void {
     const jsonHandle = this.vm.newString(worldJson);
     const seedHandle = rngSeed !== undefined ? this.vm.newNumber(rngSeed) : this.vm.undefined;
-    const res = this.vm.callFunction(this.setWorldFn, this.vm.undefined, jsonHandle, seedHandle);
+    const { result: res } = this.withInterrupt(50, () =>
+      this.vm.callFunction(this.setWorldFn, this.vm.undefined, jsonHandle, seedHandle),
+    );
     jsonHandle.dispose();
     if (rngSeed !== undefined) seedHandle.dispose();
     if (res.error) {

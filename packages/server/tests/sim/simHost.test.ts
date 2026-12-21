@@ -475,4 +475,49 @@ describe('SimHost & SimWorker', () => {
       process.off('unhandledRejection', onUnhandled);
     }
   });
+
+  it('settles replaceLayer cleanly with ok:false when replacement setup() stalls (> 250ms) and preserves committed layer', async () => {
+    const host = track(
+      new SimHost({
+        hookTimeoutMs: 2000,
+        stallTimeoutMs: 250,
+        watchdogPollMs: 20,
+      }),
+    );
+
+    await host.start('arena', defaultPlayers);
+
+    const original = await compileLayerSource(`
+      export function setup(world, api) {
+        api.spawn({ kind: 'orig-gem', x: 500, y: 350, r: 10, color: '#22c55e' });
+      }
+      export function update(world, dt, inputs, api) {
+        api.state.ticks = (api.state.ticks || 0) + 1;
+      }
+    `);
+
+    const staged = await host.stageBatch({
+      batchId: 'b-orig',
+      layers: [{ layerId: 'l-orig', version: 1, serverCode: original.serverCode }],
+    });
+    expect(staged.ok).toBe(true);
+
+    const stalledReplace = await host.replaceLayer(
+      'l-orig',
+      2,
+      'exports.setup = function() { while (true) {} };',
+    );
+    expect(stalledReplace.ok).toBe(false);
+
+    const snap = host.getSnapshot();
+    expect(snap.layers[0]?.version).toBe(1);
+    expect(snap.layers[0]?.enabled).toBe(true);
+    expect(snap.world.entities.some((e) => e.kind === 'orig-gem')).toBe(true);
+
+    const ticksBefore = Number(snap.world.state['l-orig']?.ticks ?? 0);
+    await waitFor(
+      () => Number(host.getSnapshot().world.state['l-orig']?.ticks ?? 0) > ticksBefore + 2,
+      2000,
+    );
+  });
 });

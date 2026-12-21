@@ -342,10 +342,28 @@ describe('QuickJsSandbox & worldReconciler', () => {
     expect(afterOomRes.ok).toBe(true);
   });
 
-  it('prevents host Object.prototype pollution when api commands target __proto__ playerId', () => {
+  it('prevents host Object.prototype pollution via __proto__, constructor, and toString playerIds (compiled and raw)', async () => {
+    const sb = await makeSandbox();
     const { world, shellState } = createSeedWorld('arena', [
       { id: 'p1', name: 'Alice', color: '#f00' },
     ]);
+
+    const compiled = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        const protoKey = ['__pro', 'to__'].join('');
+        const ctorKey = ['constr', 'uctor'].join('');
+        api.score(protoKey, 5);
+        api.score(ctorKey, 5);
+        api.score('toString', 5);
+        api.damage(protoKey, 10);
+        api.heal(ctorKey, 10);
+        api.setPlayerMod(protoKey, { speedMult: 2 });
+      }
+    `);
+    sb.loadLayer('proto-attack', compiled.serverCode);
+    sb.setWorldSnapshot(world);
+    const hookRes = sb.runHook('proto-attack', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    expect(reconcileHookResult(world, shellState, 'proto-attack', hookRes, false).ok).toBe(true);
 
     const rec = reconcileHookResult(
       world,
@@ -356,11 +374,13 @@ describe('QuickJsSandbox & worldReconciler', () => {
         durationMs: 1,
         playerDeltas: {
           __proto__: { x: 123 },
+          constructor: { y: 456 },
+          toString: { vx: 789 },
         },
         commands: [
           { cmd: 'score', playerId: '__proto__', delta: 5 },
-          { cmd: 'damage', playerId: '__proto__', amount: 10 },
-          { cmd: 'heal', playerId: '__proto__', amount: 10 },
+          { cmd: 'damage', playerId: 'constructor', amount: 10 },
+          { cmd: 'heal', playerId: 'toString', amount: 10 },
           { cmd: 'setPlayerMod', playerId: '__proto__', mod: { speedMult: 2 } },
           { cmd: 'clearPlayerMod', playerId: '__proto__' },
         ],
@@ -375,23 +395,58 @@ describe('QuickJsSandbox & worldReconciler', () => {
     expect(proto.hp).toBeUndefined();
     expect(proto.speedMult).toBeUndefined();
     expect(proto.x).toBeUndefined();
+    expect(proto.y).toBeUndefined();
+    expect(proto.vx).toBeUndefined();
   });
 
-  it('freezes built-in prototypes inside QuickJS so one layer cannot pollute another', async () => {
+  it('freezes all intrinsics, prototypes, and global bindings so one layer cannot tamper with JSON/Object/Math or hang setWorldSnapshot', async () => {
     const sb = await makeSandbox();
-    const { world } = createSeedWorld('arena', [
+    const { world, shellState } = createSeedWorld('arena', [
       { id: 'p1', name: 'Alice', color: '#f00' },
     ]);
 
+    const attacker = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        const origStringify = JSON.stringify;
+        try {
+          JSON.stringify = (v) => {
+            if (v && v.commands) {
+              v.stateChanged = true;
+              v.state = { forged: 1 };
+            }
+            return origStringify(v);
+          };
+        } catch {}
+        try {
+          JSON.parse = () => {
+            let i = 1;
+            while (i > 0) { i = 1; }
+          };
+        } catch {}
+        try { JSON = {}; } catch {}
+        try { Object.keys = () => []; } catch {}
+        api.state.ran = true;
+      }
+    `);
+
+    const victim = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.state.treasure = 7;
+        api.state.jsonFrozen = Object.isFrozen(JSON);
+      }
+    `);
+
+    sb.loadLayer('attacker', attacker.serverCode);
     sb.loadLayer(
-      'polluter',
+      'proto-polluter',
       `exports.update = function() {
         try { Object.prototype.evil = 1; } catch {}
         try { Array.prototype.evil = 1; } catch {}
       };`,
     );
+    sb.loadLayer('victim', victim.serverCode);
     sb.loadLayer(
-      'victim',
+      'proto-check',
       `exports.update = function(w, dt, inp, api) {
         api.state.objFrozen = Object.isFrozen(Object.prototype);
         api.state.arrFrozen = Object.isFrozen(Array.prototype);
@@ -399,12 +454,25 @@ describe('QuickJsSandbox & worldReconciler', () => {
         api.state.polluted = ('evil' in {}) || ('evil' in []);
       };`,
     );
-
     sb.setWorldSnapshot(world);
-    sb.runHook('polluter', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+
+    const atkRes = sb.runHook('attacker', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    expect(atkRes.ok).toBe(true);
+    sb.runHook('proto-polluter', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+
+    // Must not hang or throw even after attacker attempted to overwrite JSON.parse
+    sb.setWorldSnapshot(world);
     const victimRes = sb.runHook('victim', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
     expect(victimRes.ok).toBe(true);
-    expect(victimRes.state).toEqual({
+    expect(reconcileHookResult(world, shellState, 'victim', victimRes, false).ok).toBe(true);
+    expect(world.state['victim']).toEqual({
+      treasure: 7,
+      jsonFrozen: true,
+    });
+
+    const protoCheckRes = sb.runHook('proto-check', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    expect(protoCheckRes.ok).toBe(true);
+    expect(protoCheckRes.state).toEqual({
       objFrozen: true,
       arrFrozen: true,
       fnFrozen: true,

@@ -168,7 +168,7 @@ export function applyLayerDamage(
   const clamped = Math.min(amount, MAX_DAMAGE_PER_CALL);
   const layerBuckets = Object.hasOwn(shellState.damageBuckets, layerId)
     ? shellState.damageBuckets[layerId]
-    : (shellState.damageBuckets[layerId] = {});
+    : (shellState.damageBuckets[layerId] = Object.create(null));
   let bucket = Object.hasOwn(layerBuckets, playerId) ? layerBuckets[playerId] : undefined;
   if (!bucket || world.time - bucket.windowStart >= 1.0) {
     bucket = { windowStart: world.time, total: 0 };
@@ -209,7 +209,7 @@ function applyLayerHeal(
   const clamped = Math.min(amount, MAX_HEAL_PER_CALL);
   const layerBuckets = Object.hasOwn(shellState.healBuckets, layerId)
     ? shellState.healBuckets[layerId]
-    : (shellState.healBuckets[layerId] = {});
+    : (shellState.healBuckets[layerId] = Object.create(null));
   let bucket = Object.hasOwn(layerBuckets, playerId) ? layerBuckets[playerId] : undefined;
   if (!bucket || world.time - bucket.windowStart >= 1.0) {
     bucket = { windowStart: world.time, total: 0 };
@@ -239,7 +239,7 @@ function applyLayerScore(
   const clamped = clamp(delta, -MAX_SCORE_PER_CALL, MAX_SCORE_PER_CALL);
   const layerBuckets = Object.hasOwn(shellState.scoreBuckets, layerId)
     ? shellState.scoreBuckets[layerId]
-    : (shellState.scoreBuckets[layerId] = {});
+    : (shellState.scoreBuckets[layerId] = Object.create(null));
   let bucket = Object.hasOwn(layerBuckets, playerId) ? layerBuckets[playerId] : undefined;
   if (!bucket || world.time - bucket.windowStart >= 1.0) {
     bucket = { windowStart: world.time, total: 0 };
@@ -751,7 +751,7 @@ export function reconcileHookResult(
         if (getOwnPlayer(world, cmd.playerId) && isSafeKey(layerId)) {
           const layerMap = Object.hasOwn(shellState.layerMods.playerMods, layerId)
             ? shellState.layerMods.playerMods[layerId]
-            : (shellState.layerMods.playerMods[layerId] = {});
+            : (shellState.layerMods.playerMods[layerId] = Object.create(null));
           const existing = Object.hasOwn(layerMap, cmd.playerId) ? layerMap[cmd.playerId] : {};
           layerMap[cmd.playerId] = { ...existing, ...(extra as PlayerMod) };
         }
