@@ -34,7 +34,7 @@ export interface RunRenderTestResult {
 const MEMORY_LIMIT_BYTES = 32 * 1024 * 1024;
 const MAX_STACK_BYTES = 512 * 1024;
 
-const HARDEN_EVAL_AND_FUNCTION_JS = `
+const HARDEN_REALM_JS = `
 (function() {
   function blocked() {
     throw new TypeError('Dynamic code evaluation is disabled in Patchwork sandbox');
@@ -67,72 +67,58 @@ const HARDEN_EVAL_AND_FUNCTION_JS = `
     configurable: false,
   });
 
-  const freezeTargets = [
-    Object, Array, Function, String, Number, Boolean, RegExp, Math, JSON, Date,
-    Map, Set, WeakMap, WeakSet, Symbol, BigInt, Promise,
-    Error, TypeError, RangeError, SyntaxError, ReferenceError, URIError, EvalError,
-    typeof AggregateError !== 'undefined' ? AggregateError : null,
-    ArrayBuffer, DataView,
-    Int8Array, Uint8Array, Uint8ClampedArray, Int16Array, Uint16Array,
-    Int32Array, Uint32Array, Float32Array, Float64Array,
-    typeof BigInt64Array !== 'undefined' ? BigInt64Array : null,
-    typeof BigUint64Array !== 'undefined' ? BigUint64Array : null,
-    typeof Reflect !== 'undefined' ? Reflect : null,
-    typeof Proxy !== 'undefined' ? Proxy : null,
+  const seen = new Set();
+  const queue = [
+    globalThis,
     blocked,
-  ];
-  const extraProtos = [
     Object.getPrototypeOf([][Symbol.iterator]()),
     Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())),
     Object.getPrototypeOf(''[Symbol.iterator]()),
     Object.getPrototypeOf((new Map())[Symbol.iterator]()),
     Object.getPrototypeOf((new Set())[Symbol.iterator]()),
     Object.getPrototypeOf((function*() {})()),
+    Object.getPrototypeOf((async function*() {})()),
     Object.getPrototypeOf(Uint8Array.prototype),
     Object.getPrototypeOf(Uint8Array),
   ];
-
   for (let i = 0; i < ctors.length; i++) {
-    const C = ctors[i];
-    if (C) {
-      try { Object.freeze(C); } catch {}
-      if (C.prototype) { try { Object.freeze(C.prototype); } catch {} }
-    }
-  }
-  for (let i = 0; i < freezeTargets.length; i++) {
-    const t = freezeTargets[i];
-    if (!t) continue;
-    if (t.prototype) { try { Object.freeze(t.prototype); } catch {} }
-    try { Object.freeze(t); } catch {}
-  }
-  for (let i = 0; i < extraProtos.length; i++) {
-    if (extraProtos[i]) { try { Object.freeze(extraProtos[i]); } catch {} }
+    if (ctors[i]) queue.push(ctors[i]);
   }
 
-  const globalKeys = Object.getOwnPropertyNames(globalThis);
-  for (let i = 0; i < globalKeys.length; i++) {
-    const k = globalKeys[i];
-    const desc = Object.getOwnPropertyDescriptor(globalThis, k);
-    if (!desc || !desc.configurable) continue;
-    try {
+  while (queue.length > 0) {
+    const obj = queue.pop();
+    if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) continue;
+    if (seen.has(obj)) continue;
+    seen.add(obj);
+
+    const proto = Object.getPrototypeOf(obj);
+    if (proto) queue.push(proto);
+
+    const names = Object.getOwnPropertyNames(obj);
+    for (let i = 0; i < names.length; i++) {
+      const desc = Object.getOwnPropertyDescriptor(obj, names[i]);
+      if (!desc) continue;
       if ('value' in desc) {
-        Object.defineProperty(globalThis, k, {
-          value: desc.value,
-          enumerable: desc.enumerable,
-          writable: false,
-          configurable: false,
-        });
-      } else {
-        Object.defineProperty(globalThis, k, {
-          get: desc.get,
-          set: desc.set,
-          enumerable: desc.enumerable,
-          configurable: false,
-        });
+        const v = desc.value;
+        if (v && (typeof v === 'object' || typeof v === 'function')) queue.push(v);
       }
-    } catch {}
+      if (desc.get) queue.push(desc.get);
+      if (desc.set) queue.push(desc.set);
+    }
+    const syms = Object.getOwnPropertySymbols(obj);
+    for (let i = 0; i < syms.length; i++) {
+      const desc = Object.getOwnPropertyDescriptor(obj, syms[i]);
+      if (!desc) continue;
+      if ('value' in desc) {
+        const v = desc.value;
+        if (v && (typeof v === 'object' || typeof v === 'function')) queue.push(v);
+      }
+      if (desc.get) queue.push(desc.get);
+      if (desc.set) queue.push(desc.set);
+    }
+
+    Object.freeze(obj);
   }
-  try { Object.freeze(globalThis); } catch {}
 })();
 `;
 
@@ -146,32 +132,31 @@ const BOOTSTRAP_HARNESS_JS = `
   const _NumberIsFinite = Number.isFinite;
   const _MathImul = Math.imul;
   const _String = String;
-  const _call = Function.prototype.call;
-  const _charCodeAt = String.prototype.charCodeAt;
+  const _charCodeAt = Function.prototype.call.bind(String.prototype.charCodeAt);
 
-  const layers = _ObjectCreate(null);
+  let modExports = {};
   let baseWorld = null;
+  let prngState = undefined;
   let baseSeed = 0x50415443;
-  const prngStates = _ObjectCreate(null);
   let idSeq = 0;
 
   function hashString(str, seed) {
     let h = seed >>> 0;
     for (let i = 0; i < str.length; i++) {
-      h = _MathImul(h ^ _call.call(_charCodeAt, str, i), 2654435761) >>> 0;
+      h = _MathImul(h ^ _charCodeAt(str, i), 2654435761) >>> 0;
     }
     return h || 1;
   }
 
   function nextRandom(layerId) {
-    let a = prngStates[layerId];
+    let a = prngState;
     if (a === undefined) {
       a = hashString(layerId, baseSeed);
     }
     a = (a + 0x6d2b79f5) | 0;
     let t = _MathImul(a ^ (a >>> 15), 1 | a);
     t = (t + _MathImul(t ^ (t >>> 7), 61 | t)) ^ t;
-    prngStates[layerId] = a;
+    prngState = a;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   }
 
@@ -199,29 +184,22 @@ const BOOTSTRAP_HARNESS_JS = `
     baseWorld = _JSONParse(worldJson);
     if (typeof seedVal === 'number') {
       baseSeed = seedVal >>> 0;
-      const keys = _ObjectKeys(prngStates);
-      for (let i = 0; i < keys.length; i++) delete prngStates[keys[i]];
+      prngState = undefined;
     }
   }
 
-  function unloadLayer(layerId) {
-    delete layers[layerId];
-    delete prngStates[layerId];
-  }
-
-  function registerLayerExports(layerId, exp) {
-    layers[layerId] = exp || {};
+  function registerLayerExports(exp) {
+    modExports = exp || {};
     const present = [];
     const hooks = ['setup', 'beforeMove', 'update', 'cleanup'];
     for (let i = 0; i < hooks.length; i++) {
-      if (typeof layers[layerId][hooks[i]] === 'function') present[present.length] = hooks[i];
+      if (typeof modExports[hooks[i]] === 'function') present[present.length] = hooks[i];
     }
     return _JSONStringify(present);
   }
 
   function runHook(layerId, hookName, dt, inputsJson) {
-    const mod = layers[layerId];
-    if (!mod || typeof mod[hookName] !== 'function') {
+    if (!modExports || typeof modExports[hookName] !== 'function') {
       return _JSONStringify({ ok: true, skipped: true, commands: [] });
     }
     if (!baseWorld) {
@@ -386,9 +364,9 @@ const BOOTSTRAP_HARNESS_JS = `
     const origInputsStr = hookName === 'beforeMove' ? _JSONStringify(inputs) : '';
 
     if (hookName === 'setup' || hookName === 'cleanup') {
-      mod[hookName](view, api);
+      modExports[hookName](view, api);
     } else {
-      mod[hookName](view, dt, inputs, api);
+      modExports[hookName](view, dt, inputs, api);
     }
 
     if (nonFiniteError) {
@@ -481,7 +459,7 @@ const BOOTSTRAP_HARNESS_JS = `
     return _JSONStringify(out);
   }
 
-  return { setWorld, unloadLayer, registerLayerExports, runHook };
+  return { setWorld, registerLayerExports, runHook };
 })();
 `;
 
@@ -563,25 +541,80 @@ interface RawHookPayload {
   commands?: HookCommand[];
 }
 
+interface LayerIsolate {
+  runtime: QuickJSRuntime;
+  vm: QuickJSContext;
+  setWorldFn: QuickJSHandle;
+  registerLayerFn: QuickJSHandle;
+  runHookFn: QuickJSHandle;
+  hooks: Set<ServerHookName>;
+  syncedWorldVersion: number;
+  syncedRngGeneration: number;
+}
+
+function formatErrorHandle(vm: QuickJSContext, errHandle: QuickJSHandle): string {
+  try {
+    const dumped = vm.dump(errHandle);
+    if (dumped && typeof dumped === 'object' && 'message' in dumped) {
+      const name = 'name' in dumped ? String((dumped as { name?: unknown }).name) : 'Error';
+      const message = String((dumped as { message?: unknown }).message);
+      return `${name}: ${message}`;
+    }
+    return String(dumped);
+  } catch {
+    return 'QuickJS execution error';
+  }
+}
+
+function checkMemoryUsageExceeded(runtime: QuickJSRuntime): boolean {
+  const dump = runtime.dumpMemoryUsage();
+  const match = /memory used\s+\d+\s+(\d+)/.exec(dump);
+  return match !== null && Number(match[1]) > MEMORY_LIMIT_BYTES;
+}
+
+function withRuntimeInterrupt<T>(
+  runtime: QuickJSRuntime,
+  timeoutMs: number,
+  fn: () => T,
+): { result: T; memoryLimitExceeded: boolean } {
+  const deadline = Date.now() + Math.max(1, timeoutMs);
+  let ticks = 0;
+  let memoryLimitExceeded = false;
+  runtime.setInterruptHandler(() => {
+    if (Date.now() > deadline) return true;
+    ticks += 1;
+    if (ticks % 2 === 1 && checkMemoryUsageExceeded(runtime)) {
+      memoryLimitExceeded = true;
+      return true;
+    }
+    return false;
+  });
+  try {
+    return { result: fn(), memoryLimitExceeded };
+  } finally {
+    runtime.removeInterruptHandler();
+  }
+}
+
+function disposeIsolate(iso: LayerIsolate): void {
+  iso.setWorldFn.dispose();
+  iso.registerLayerFn.dispose();
+  iso.runHookFn.dispose();
+  iso.vm.dispose();
+  iso.runtime.dispose();
+}
+
 export class QuickJsSandbox {
   private readonly qjs: QuickJSWASMModule;
-  private runtime!: QuickJSRuntime;
-  private vm!: QuickJSContext;
-  private setWorldFn!: QuickJSHandle;
-  private unloadLayerFn!: QuickJSHandle;
-  private registerLayerFn!: QuickJSHandle;
-  private runHookFn!: QuickJSHandle;
-  private renderRunnerFn!: QuickJSHandle;
-
-  private readonly loadedSources = new Map<string, string>();
-  private readonly layerHooks = new Map<string, Set<ServerHookName>>();
+  private readonly isolates = new Map<string, LayerIsolate>();
   private lastWorldJson: string | null = null;
-  private lastRngSeed: number | undefined;
+  private worldVersion = 0;
+  private rngSeed: number | undefined;
+  private rngGeneration = 0;
   private disposed = false;
 
   constructor(qjs: QuickJSWASMModule) {
     this.qjs = qjs;
-    this.initRuntime();
   }
 
   static async create(): Promise<QuickJsSandbox> {
@@ -589,227 +622,180 @@ export class QuickJsSandbox {
     return new QuickJsSandbox(qjs);
   }
 
-  private initRuntime(): void {
-    this.runtime = this.qjs.newRuntime();
-    this.runtime.setMemoryLimit(MEMORY_LIMIT_BYTES);
-    this.runtime.setMaxStackSize(MAX_STACK_BYTES);
-    this.vm = this.runtime.newContext();
+  private createLayerIsolate(): LayerIsolate {
+    const runtime = this.qjs.newRuntime();
+    runtime.setMemoryLimit(MEMORY_LIMIT_BYTES);
+    runtime.setMaxStackSize(MAX_STACK_BYTES);
+    const vm = runtime.newContext();
 
-    // 1. Bootstrap server harness and render harness BEFORE locking down eval/Function
-    const harnessRes = this.vm.evalCode(BOOTSTRAP_HARNESS_JS, 'patchwork-harness.js');
-    if (harnessRes.error) {
-      const msg = this.formatErrorHandle(harnessRes.error);
-      harnessRes.error.dispose();
-      throw new Error(`Failed to bootstrap QuickJS harness: ${msg}`);
-    }
-    const harnessObj = harnessRes.value;
-    this.setWorldFn = this.vm.getProp(harnessObj, 'setWorld');
-    this.unloadLayerFn = this.vm.getProp(harnessObj, 'unloadLayer');
-    this.registerLayerFn = this.vm.getProp(harnessObj, 'registerLayerExports');
-    this.runHookFn = this.vm.getProp(harnessObj, 'runHook');
-    harnessObj.dispose();
+    let setWorldFn: QuickJSHandle | undefined;
+    let registerLayerFn: QuickJSHandle | undefined;
+    let runHookFn: QuickJSHandle | undefined;
 
-    const renderRes = this.vm.evalCode(RENDER_HARNESS_JS, 'patchwork-render-harness.js');
-    if (renderRes.error) {
-      const msg = this.formatErrorHandle(renderRes.error);
-      renderRes.error.dispose();
-      throw new Error(`Failed to bootstrap QuickJS render harness: ${msg}`);
-    }
-    this.renderRunnerFn = renderRes.value;
-
-    // 2. Hardening: disable Function, eval, and all Function prototype constructors before ANY layer code runs
-    const hardenRes = this.vm.evalCode(HARDEN_EVAL_AND_FUNCTION_JS, 'patchwork-harden.js');
-    if (hardenRes.error) {
-      const msg = this.formatErrorHandle(hardenRes.error);
-      hardenRes.error.dispose();
-      throw new Error(`Failed to harden QuickJS context: ${msg}`);
-    }
-    hardenRes.value.dispose();
-  }
-
-  private disposeRuntimeHandles(): void {
-    this.setWorldFn?.dispose();
-    this.unloadLayerFn?.dispose();
-    this.registerLayerFn?.dispose();
-    this.runHookFn?.dispose();
-    this.renderRunnerFn?.dispose();
-    this.vm?.dispose();
-    this.runtime?.dispose();
-  }
-
-  private rebuildAfterFatal(excludeLayerId?: string): void {
-    this.disposeRuntimeHandles();
-    this.initRuntime();
-    if (excludeLayerId) {
-      this.loadedSources.delete(excludeLayerId);
-      this.layerHooks.delete(excludeLayerId);
-    }
-    for (const [id, code] of this.loadedSources.entries()) {
-      try {
-        this.evalAndRegisterLayer(id, code, 50);
-      } catch {
-        this.loadedSources.delete(id);
-        this.layerHooks.delete(id);
-      }
-    }
-    if (this.lastWorldJson !== null) {
-      this.injectWorldJson(this.lastWorldJson, this.lastRngSeed);
-    }
-  }
-
-  private formatErrorHandle(errHandle: QuickJSHandle): string {
     try {
-      const dumped = this.vm.dump(errHandle);
-      if (dumped && typeof dumped === 'object' && 'message' in dumped) {
-        const name = 'name' in dumped ? String((dumped as { name?: unknown }).name) : 'Error';
-        const message = String((dumped as { message?: unknown }).message);
-        return `${name}: ${message}`;
+      const harnessRes = vm.evalCode(BOOTSTRAP_HARNESS_JS, 'patchwork-harness.js');
+      if (harnessRes.error) {
+        const msg = formatErrorHandle(vm, harnessRes.error);
+        harnessRes.error.dispose();
+        throw new Error(`Failed to bootstrap QuickJS harness: ${msg}`);
       }
-      return String(dumped);
-    } catch {
-      return 'QuickJS execution error';
-    }
-  }
+      const harnessObj = harnessRes.value;
+      setWorldFn = vm.getProp(harnessObj, 'setWorld');
+      registerLayerFn = vm.getProp(harnessObj, 'registerLayerExports');
+      runHookFn = vm.getProp(harnessObj, 'runHook');
+      harnessObj.dispose();
 
-  private checkMemoryUsageExceeded(): boolean {
-    const dump = this.runtime.dumpMemoryUsage();
-    const match = /memory used\s+\d+\s+(\d+)/.exec(dump);
-    return match !== null && Number(match[1]) > MEMORY_LIMIT_BYTES;
-  }
-
-  private withInterrupt<T>(
-    timeoutMs: number,
-    fn: () => T,
-  ): { result: T; memoryLimitExceeded: boolean } {
-    const deadline = Date.now() + Math.max(1, timeoutMs);
-    let ticks = 0;
-    let memoryLimitExceeded = false;
-    this.runtime.setInterruptHandler(() => {
-      if (Date.now() > deadline) return true;
-      ticks += 1;
-      if (ticks % 2 === 1 && this.checkMemoryUsageExceeded()) {
-        memoryLimitExceeded = true;
-        return true;
+      const hardenRes = vm.evalCode(HARDEN_REALM_JS, 'patchwork-harden.js');
+      if (hardenRes.error) {
+        const msg = formatErrorHandle(vm, hardenRes.error);
+        hardenRes.error.dispose();
+        throw new Error(`Failed to harden QuickJS realm: ${msg}`);
       }
-      return false;
-    });
-    try {
-      return { result: fn(), memoryLimitExceeded };
-    } finally {
-      this.runtime.removeInterruptHandler();
-    }
-  }
+      hardenRes.value.dispose();
 
-  private evalAndRegisterLayer(layerId: string, serverCode: string, timeoutMs: number): void {
-    const wrapped = `(function() {
-      const exports = {};
-      const module = { exports };
-      ${serverCode}
-      return module.exports;
-    })()`;
-
-    const { result: evalRes, memoryLimitExceeded } = this.withInterrupt(timeoutMs, () =>
-      this.vm.evalCode(wrapped, `layer:${layerId}.cjs`),
-    );
-
-    if (evalRes.error) {
-      const rawMsg = this.formatErrorHandle(evalRes.error);
-      evalRes.error.dispose();
-      const msg = memoryLimitExceeded
-        ? 'InternalError: out of memory (exceeded 32 MB memory limit)'
-        : rawMsg;
-      throw new Error(msg);
-    }
-
-    const exportsHandle = evalRes.value;
-    let idHandle: QuickJSHandle | undefined;
-    try {
-      idHandle = this.vm.newString(layerId);
-      const { result: regRes } = this.withInterrupt(timeoutMs, () =>
-        this.vm.callFunction(
-          this.registerLayerFn,
-          this.vm.undefined,
-          idHandle!,
-          exportsHandle,
-        ),
-      );
-      idHandle.dispose();
-      idHandle = undefined;
-      exportsHandle.dispose();
-
-      if (regRes.error) {
-        const msg = this.formatErrorHandle(regRes.error);
-        regRes.error.dispose();
-        throw new Error(msg);
-      }
-
-      const presentJson = this.vm.getString(regRes.value);
-      regRes.value.dispose();
-      const present = JSON.parse(presentJson) as ServerHookName[];
-      this.layerHooks.set(layerId, new Set(present));
+      return {
+        runtime,
+        vm,
+        setWorldFn,
+        registerLayerFn,
+        runHookFn,
+        hooks: new Set<ServerHookName>(),
+        syncedWorldVersion: -1,
+        syncedRngGeneration: -1,
+      };
     } catch (err) {
-      if (idHandle) {
-        idHandle.dispose();
-        exportsHandle.dispose();
-      }
+      setWorldFn?.dispose();
+      registerLayerFn?.dispose();
+      runHookFn?.dispose();
+      vm.dispose();
+      runtime.dispose();
       throw err;
     }
   }
 
   loadLayer(layerId: string, serverCode: string, timeoutMs = 50): void {
     if (this.disposed) throw new Error('QuickJsSandbox is disposed');
+    this.unloadLayer(layerId);
+
+    const iso = this.createLayerIsolate();
+    let exportsHandle: QuickJSHandle | undefined;
     try {
-      this.evalAndRegisterLayer(layerId, serverCode, timeoutMs);
-      this.loadedSources.set(layerId, serverCode);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/out of memory|memory/i.test(msg)) {
-        this.rebuildAfterFatal(layerId);
+      const wrapped = `(function() {
+        const exports = {};
+        const module = { exports };
+        ${serverCode}
+        return module.exports;
+      })()`;
+
+      const { result: evalRes, memoryLimitExceeded } = withRuntimeInterrupt(
+        iso.runtime,
+        timeoutMs,
+        () => iso.vm.evalCode(wrapped, `layer:${layerId}.cjs`),
+      );
+
+      if (evalRes.error) {
+        const rawMsg = formatErrorHandle(iso.vm, evalRes.error);
+        evalRes.error.dispose();
+        throw new Error(
+          memoryLimitExceeded
+            ? 'InternalError: out of memory (exceeded 32 MB memory limit)'
+            : rawMsg,
+        );
       }
-      throw new Error(msg);
+
+      exportsHandle = evalRes.value;
+      const { result: regRes } = withRuntimeInterrupt(iso.runtime, timeoutMs, () =>
+        iso.vm.callFunction(iso.registerLayerFn, iso.vm.undefined, exportsHandle!),
+      );
+      exportsHandle.dispose();
+      exportsHandle = undefined;
+
+      if (regRes.error) {
+        const msg = formatErrorHandle(iso.vm, regRes.error);
+        regRes.error.dispose();
+        throw new Error(msg);
+      }
+
+      const presentJson = iso.vm.getString(regRes.value);
+      regRes.value.dispose();
+
+      if (checkMemoryUsageExceeded(iso.runtime)) {
+        throw new Error('InternalError: out of memory (exceeded 32 MB memory limit)');
+      }
+
+      iso.hooks = new Set(JSON.parse(presentJson) as ServerHookName[]);
+      this.isolates.set(layerId, iso);
+    } catch (err) {
+      exportsHandle?.dispose();
+      disposeIsolate(iso);
+      throw err instanceof Error ? err : new Error(String(err));
     }
   }
 
   hasHook(layerId: string, hook: ServerHookName): boolean {
-    return this.layerHooks.get(layerId)?.has(hook) ?? false;
+    return this.isolates.get(layerId)?.hooks.has(hook) ?? false;
   }
 
   unloadLayer(layerId: string): void {
-    if (this.disposed) return;
-    this.loadedSources.delete(layerId);
-    this.layerHooks.delete(layerId);
-    const idHandle = this.vm.newString(layerId);
-    const { result: res } = this.withInterrupt(50, () =>
-      this.vm.callFunction(this.unloadLayerFn, this.vm.undefined, idHandle),
-    );
-    idHandle.dispose();
-    if (res.error) res.error.dispose();
-    else res.value.dispose();
-  }
-
-  private injectWorldJson(worldJson: string, rngSeed?: number): void {
-    const jsonHandle = this.vm.newString(worldJson);
-    const seedHandle = rngSeed !== undefined ? this.vm.newNumber(rngSeed) : this.vm.undefined;
-    const { result: res } = this.withInterrupt(50, () =>
-      this.vm.callFunction(this.setWorldFn, this.vm.undefined, jsonHandle, seedHandle),
-    );
-    jsonHandle.dispose();
-    if (rngSeed !== undefined) seedHandle.dispose();
-    if (res.error) {
-      const msg = this.formatErrorHandle(res.error);
-      res.error.dispose();
-      throw new Error(`Failed to set world snapshot: ${msg}`);
-    }
-    res.value.dispose();
+    const iso = this.isolates.get(layerId);
+    if (!iso) return;
+    this.isolates.delete(layerId);
+    disposeIsolate(iso);
   }
 
   setWorldSnapshot(world: World, rngSeed?: number): void {
     if (this.disposed) throw new Error('QuickJsSandbox is disposed');
     const stripped = stripPlayerNamesForServerView(world);
-    const worldJson = JSON.stringify(stripped);
-    this.lastWorldJson = worldJson;
-    if (rngSeed !== undefined) this.lastRngSeed = rngSeed;
-    this.injectWorldJson(worldJson, rngSeed);
+    this.lastWorldJson = JSON.stringify(stripped);
+    this.worldVersion += 1;
+    if (rngSeed !== undefined) {
+      this.rngSeed = rngSeed;
+      this.rngGeneration += 1;
+    }
+  }
+
+  private syncWorldIntoIsolate(iso: LayerIsolate, timeoutMs: number): void {
+    if (this.lastWorldJson === null) {
+      throw new Error('World snapshot not initialized');
+    }
+    const needsWorld = iso.syncedWorldVersion !== this.worldVersion;
+    const needsSeed = this.rngSeed !== undefined && iso.syncedRngGeneration !== this.rngGeneration;
+    if (!needsWorld && !needsSeed) return;
+
+    let jsonHandle: QuickJSHandle | undefined;
+    let seedHandle: QuickJSHandle | undefined;
+    try {
+      jsonHandle = iso.vm.newString(this.lastWorldJson);
+      if (needsSeed && this.rngSeed !== undefined) {
+        seedHandle = iso.vm.newNumber(this.rngSeed);
+      }
+      const { result: res, memoryLimitExceeded } = withRuntimeInterrupt(
+        iso.runtime,
+        timeoutMs,
+        () =>
+          iso.vm.callFunction(
+            iso.setWorldFn,
+            iso.vm.undefined,
+            jsonHandle!,
+            seedHandle ?? iso.vm.undefined,
+          ),
+      );
+      if (res.error) {
+        const rawMsg = formatErrorHandle(iso.vm, res.error);
+        res.error.dispose();
+        throw new Error(
+          memoryLimitExceeded
+            ? 'InternalError: out of memory (exceeded 32 MB memory limit)'
+            : `Failed to set world snapshot: ${rawMsg}`,
+        );
+      }
+      res.value.dispose();
+      iso.syncedWorldVersion = this.worldVersion;
+      if (needsSeed) iso.syncedRngGeneration = this.rngGeneration;
+    } finally {
+      jsonHandle?.dispose();
+      seedHandle?.dispose();
+    }
   }
 
   runHook(
@@ -820,7 +806,8 @@ export class QuickJsSandbox {
     if (this.disposed) {
       return { ok: false, durationMs: 0, error: 'QuickJsSandbox is disposed', commands: [] };
     }
-    if (!this.hasHook(layerId, hook)) {
+    const iso = this.isolates.get(layerId);
+    if (!iso || !iso.hooks.has(hook)) {
       return { ok: true, skipped: true, durationMs: 0, commands: [] };
     }
 
@@ -850,44 +837,59 @@ export class QuickJsSandbox {
     };
 
     try {
-      idHandle = this.vm.newString(layerId);
-      hookHandle = this.vm.newString(hook);
-      dtHandle = this.vm.newNumber(args.dt ?? 0);
+      this.syncWorldIntoIsolate(iso, args.timeoutMs);
+
+      idHandle = iso.vm.newString(layerId);
+      hookHandle = iso.vm.newString(hook);
+      dtHandle = iso.vm.newNumber(args.dt ?? 0);
       if (args.inputs) {
-        inputsHandle = this.vm.newString(JSON.stringify(args.inputs));
+        inputsHandle = iso.vm.newString(JSON.stringify(args.inputs));
       }
 
-      const { result: res, memoryLimitExceeded } = this.withInterrupt(args.timeoutMs, () =>
-        this.vm.callFunction(
-          this.runHookFn,
-          this.vm.undefined,
-          idHandle!,
-          hookHandle!,
-          dtHandle!,
-          inputsHandle ?? this.vm.undefined,
-        ),
+      const { result: res, memoryLimitExceeded } = withRuntimeInterrupt(
+        iso.runtime,
+        args.timeoutMs,
+        () =>
+          iso.vm.callFunction(
+            iso.runHookFn,
+            iso.vm.undefined,
+            idHandle!,
+            hookHandle!,
+            dtHandle!,
+            inputsHandle ?? iso.vm.undefined,
+          ),
       );
 
       const durationMs = performance.now() - t0;
 
       if (res.error) {
-        const rawMsg = this.formatErrorHandle(res.error);
+        const rawMsg = formatErrorHandle(iso.vm, res.error);
         res.error.dispose();
         const msg = memoryLimitExceeded
           ? 'InternalError: out of memory (exceeded 32 MB memory limit)'
           : rawMsg;
         disposeLocals();
         if (memoryLimitExceeded || /out of memory/i.test(msg)) {
-          this.rebuildAfterFatal(layerId);
+          this.unloadLayer(layerId);
         }
         return { ok: false, durationMs, error: msg, commands: [] };
       }
 
-      const outJson = this.vm.getString(res.value);
+      const outJson = iso.vm.getString(res.value);
       res.value.dispose();
       disposeLocals();
-      const parsed = JSON.parse(outJson) as RawHookPayload;
 
+      if (checkMemoryUsageExceeded(iso.runtime)) {
+        this.unloadLayer(layerId);
+        return {
+          ok: false,
+          durationMs,
+          error: 'InternalError: out of memory (exceeded 32 MB memory limit)',
+          commands: [],
+        };
+      }
+
+      const parsed = JSON.parse(outJson) as RawHookPayload;
       return {
         ok: parsed.ok,
         skipped: parsed.skipped,
@@ -906,7 +908,7 @@ export class QuickJsSandbox {
       const msg = err instanceof Error ? err.message : String(err);
       disposeLocals();
       if (/out of memory|memory/i.test(msg)) {
-        this.rebuildAfterFatal(layerId);
+        this.unloadLayer(layerId);
       }
       return { ok: false, durationMs, error: msg, commands: [] };
     } finally {
@@ -927,83 +929,98 @@ export class QuickJsSandbox {
       return { ok: true, opsCount: 0, durationMs: 0 };
     }
 
-    const wrapped = `(function() {
-      const exports = {};
-      const module = { exports };
-      ${renderTestCode}
-      return module.exports;
-    })()`;
+    const runtime = this.qjs.newRuntime();
+    runtime.setMemoryLimit(MEMORY_LIMIT_BYTES);
+    runtime.setMaxStackSize(MAX_STACK_BYTES);
+    const vm = runtime.newContext();
 
-    const { result: loadRes, memoryLimitExceeded: loadOom } = this.withInterrupt(timeoutMs, () =>
-      this.vm.evalCode(wrapped, `render:${layerId}.cjs`),
-    );
-    if (loadRes.error) {
-      const rawMsg = this.formatErrorHandle(loadRes.error);
-      loadRes.error.dispose();
-      const msg = loadOom
-        ? 'InternalError: out of memory (exceeded 32 MB memory limit)'
-        : rawMsg;
-      if (loadOom || /out of memory/i.test(msg)) this.rebuildAfterFatal();
-      return { ok: false, opsCount: 0, durationMs: 0, error: msg };
-    }
-
-    let modHandle: QuickJSHandle | undefined = loadRes.value;
+    let renderRunnerFn: QuickJSHandle | undefined;
+    let modHandle: QuickJSHandle | undefined;
     let worldHandle: QuickJSHandle | undefined;
     let idHandle: QuickJSHandle | undefined;
     let maxOpsHandle: QuickJSHandle | undefined;
 
-    const disposeLocals = (): void => {
-      if (modHandle) {
-        modHandle.dispose();
-        modHandle = undefined;
-      }
-      if (worldHandle) {
-        worldHandle.dispose();
-        worldHandle = undefined;
-      }
-      if (idHandle) {
-        idHandle.dispose();
-        idHandle = undefined;
-      }
-      if (maxOpsHandle) {
-        maxOpsHandle.dispose();
-        maxOpsHandle = undefined;
-      }
-    };
-
-    const t0 = performance.now();
     try {
-      const worldJson = JSON.stringify(buildClientRenderWorldView(world, layerId));
-      worldHandle = this.vm.newString(worldJson);
-      idHandle = this.vm.newString(layerId);
-      maxOpsHandle = this.vm.newNumber(CAPS.MAX_DRAW_OPS_PER_LAYER);
+      const renderRes = vm.evalCode(RENDER_HARNESS_JS, 'patchwork-render-harness.js');
+      if (renderRes.error) {
+        const msg = formatErrorHandle(vm, renderRes.error);
+        renderRes.error.dispose();
+        return { ok: false, opsCount: 0, durationMs: 0, error: msg };
+      }
+      renderRunnerFn = renderRes.value;
 
-      const { result: callRes, memoryLimitExceeded } = this.withInterrupt(timeoutMs, () =>
-        this.vm.callFunction(
-          this.renderRunnerFn,
-          this.vm.undefined,
-          modHandle!,
-          worldHandle!,
-          idHandle!,
-          maxOpsHandle!,
-        ),
+      const hardenRes = vm.evalCode(HARDEN_REALM_JS, 'patchwork-harden.js');
+      if (hardenRes.error) {
+        const msg = formatErrorHandle(vm, hardenRes.error);
+        hardenRes.error.dispose();
+        return { ok: false, opsCount: 0, durationMs: 0, error: msg };
+      }
+      hardenRes.value.dispose();
+
+      const wrapped = `(function() {
+        const exports = {};
+        const module = { exports };
+        ${renderTestCode}
+        return module.exports;
+      })()`;
+
+      const { result: loadRes, memoryLimitExceeded: loadOom } = withRuntimeInterrupt(
+        runtime,
+        timeoutMs,
+        () => vm.evalCode(wrapped, `render:${layerId}.cjs`),
+      );
+      if (loadRes.error) {
+        const rawMsg = formatErrorHandle(vm, loadRes.error);
+        loadRes.error.dispose();
+        const msg = loadOom
+          ? 'InternalError: out of memory (exceeded 32 MB memory limit)'
+          : rawMsg;
+        return { ok: false, opsCount: 0, durationMs: 0, error: msg };
+      }
+      modHandle = loadRes.value;
+
+      const worldJson = JSON.stringify(buildClientRenderWorldView(world, layerId));
+      worldHandle = vm.newString(worldJson);
+      idHandle = vm.newString(layerId);
+      maxOpsHandle = vm.newNumber(CAPS.MAX_DRAW_OPS_PER_LAYER);
+
+      const t0 = performance.now();
+      const { result: callRes, memoryLimitExceeded } = withRuntimeInterrupt(
+        runtime,
+        timeoutMs,
+        () =>
+          vm.callFunction(
+            renderRunnerFn!,
+            vm.undefined,
+            modHandle!,
+            worldHandle!,
+            idHandle!,
+            maxOpsHandle!,
+          ),
       );
       const durationMs = performance.now() - t0;
 
       if (callRes.error) {
-        const rawMsg = this.formatErrorHandle(callRes.error);
+        const rawMsg = formatErrorHandle(vm, callRes.error);
         callRes.error.dispose();
         const msg = memoryLimitExceeded
           ? 'InternalError: out of memory (exceeded 32 MB memory limit)'
           : rawMsg;
-        disposeLocals();
-        if (memoryLimitExceeded || /out of memory/i.test(msg)) this.rebuildAfterFatal();
         return { ok: false, opsCount: 0, durationMs, error: msg };
       }
 
-      const statsJson = this.vm.getString(callRes.value);
+      const statsJson = vm.getString(callRes.value);
       callRes.value.dispose();
-      disposeLocals();
+
+      if (checkMemoryUsageExceeded(runtime)) {
+        return {
+          ok: false,
+          opsCount: 0,
+          durationMs,
+          error: 'InternalError: out of memory (exceeded 32 MB memory limit)',
+        };
+      }
+
       const stats = JSON.parse(statsJson) as {
         totalOps: number;
         overflow: boolean;
@@ -1029,21 +1046,29 @@ export class QuickJsSandbox {
       }
       return { ok: true, opsCount: stats.totalOps, durationMs };
     } catch (err) {
-      const durationMs = performance.now() - t0;
-      const msg = err instanceof Error ? err.message : String(err);
-      disposeLocals();
-      if (/out of memory|memory/i.test(msg)) this.rebuildAfterFatal();
-      return { ok: false, opsCount: 0, durationMs, error: msg };
+      return {
+        ok: false,
+        opsCount: 0,
+        durationMs: 0,
+        error: err instanceof Error ? err.message : String(err),
+      };
     } finally {
-      disposeLocals();
+      modHandle?.dispose();
+      worldHandle?.dispose();
+      idHandle?.dispose();
+      maxOpsHandle?.dispose();
+      renderRunnerFn?.dispose();
+      vm.dispose();
+      runtime.dispose();
     }
   }
 
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.disposeRuntimeHandles();
-    this.loadedSources.clear();
-    this.layerHooks.clear();
+    for (const iso of this.isolates.values()) {
+      disposeIsolate(iso);
+    }
+    this.isolates.clear();
   }
 }

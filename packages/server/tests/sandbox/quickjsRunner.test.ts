@@ -480,6 +480,73 @@ describe('QuickJsSandbox & worldReconciler', () => {
     });
   });
 
+  it('recursively freezes every object reachable from globalThis (0 unfrozen) and blocks Function.prototype.call hijack', async () => {
+    const sb = await makeSandbox();
+    const { world } = createSeedWorld('arena', [
+      { id: 'p1', name: 'Alice', color: '#f00' },
+    ]);
+
+    const walkCjs = `
+      exports.update = function(w, dt, inp, api) {
+        const seen = new Set();
+        const unfrozen = [];
+        const q = [globalThis];
+        while (q.length > 0) {
+          const obj = q.pop();
+          if (!obj || (typeof obj !== 'object' && typeof obj !== 'function') || seen.has(obj)) continue;
+          seen.add(obj);
+          if (!Object.isFrozen(obj)) unfrozen.push(String(obj));
+          const p = Object.getPrototypeOf(obj);
+          if (p) q.push(p);
+          for (const k of [...Object.getOwnPropertyNames(obj), ...Object.getOwnPropertySymbols(obj)]) {
+            const d = Object.getOwnPropertyDescriptor(obj, k);
+            if (!d) continue;
+            if ('value' in d && d.value && (typeof d.value === 'object' || typeof d.value === 'function')) q.push(d.value);
+            if (d.get) q.push(d.get);
+            if (d.set) q.push(d.set);
+          }
+        }
+        api.state.visited = seen.size;
+        api.state.unfrozenCount = unfrozen.length;
+      };
+    `;
+    sb.loadLayer('walk', walkCjs);
+    sb.setWorldSnapshot(world);
+    const walkRes = sb.runHook('walk', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 200 });
+    expect(walkRes.ok).toBe(true);
+    expect(Number(walkRes.state?.visited)).toBeGreaterThan(200);
+    expect(walkRes.state?.unfrozenCount).toBe(0);
+
+    const callHijack = await compileLayerSource(`
+      const defProp = Object[['define', 'Property'].join('')];
+      export function update(world, dt, inputs, api) {
+        try {
+          defProp((() => 0).call, 'call', {
+            value() { throw new Error('call'); },
+          });
+        } catch {}
+        api.state.r = api.random();
+      }
+    `);
+    const victim = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.state.r = api.random();
+      }
+    `);
+
+    sb.loadLayer('call-hijack', callHijack.serverCode);
+    sb.loadLayer('call-victim', victim.serverCode);
+    sb.setWorldSnapshot(world);
+
+    const atkRes = sb.runHook('call-hijack', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    expect(atkRes.ok).toBe(true);
+    expect(typeof atkRes.state?.r).toBe('number');
+
+    const vicRes = sb.runHook('call-victim', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    expect(vicRes.ok).toBe(true);
+    expect(typeof vicRes.state?.r).toBe('number');
+  });
+
   it('purgeLayerFromWorld removes entities, surfaces, hud, state, and mods by layerId', async () => {
     const sb = await makeSandbox();
     const { world, shellState } = createSeedWorld('arena', [

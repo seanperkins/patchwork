@@ -141,7 +141,6 @@ export class SimHost {
 
   private nextReqId = 1;
   private readonly pendingRpcs = new Map<number, PendingRpc>();
-  private activeStageBatchReqId: number | null = null;
 
   private watchdogTimer: NodeJS.Timeout | null = null;
   private lastHeartbeatSeq = 0;
@@ -377,7 +376,6 @@ export class SimHost {
             rpc.reject(new Error(`SimWorker restarted after stalled staged setup: ${reason}`));
           }
         }
-        this.activeStageBatchReqId = null;
 
         if (!this.terminated) {
           try {
@@ -440,7 +438,6 @@ export class SimHost {
           rpc.reject(new Error(`SimWorker restarted during request: ${reason}`));
         }
       }
-      this.activeStageBatchReqId = null;
 
       let quarantinedLayerId: string | undefined;
       let recoveryMsg: string;
@@ -556,9 +553,6 @@ export class SimHost {
         const rpc = this.pendingRpcs.get(msg.reqId);
         if (!rpc) return;
         this.pendingRpcs.delete(msg.reqId);
-        if (this.activeStageBatchReqId === msg.reqId) {
-          this.activeStageBatchReqId = null;
-        }
         rpc.resolve(msg);
       }
     }
@@ -576,9 +570,6 @@ export class SimHost {
     }
 
     const reqId = this.nextReqId++;
-    if (kind === 'stage_batch') {
-      this.activeStageBatchReqId = reqId;
-    }
     const promise = new Promise<WorkerToHostMessage>((resolve, reject) => {
       this.pendingRpcs.set(reqId, { resolve, reject, kind });
     });
@@ -896,7 +887,6 @@ export class SimHost {
       this.pendingRpcs.delete(id);
       rpc.reject(new Error('SimHost terminated'));
     }
-    this.activeStageBatchReqId = null;
 
     await this.killCurrentWorker();
   }

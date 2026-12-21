@@ -356,7 +356,6 @@ describe('SimHost & SimWorker', () => {
       ],
     });
 
-    // Replace middle layer lb -> version 2 in place
     const layerBv2 = await compileLayerSource(`
       export function setup(world, api) {
         api.spawn({ kind: 'marker-b-v2', x: 320, y: 220, r: 10, color: '#0f0' });
@@ -369,7 +368,6 @@ describe('SimHost & SimWorker', () => {
     expect(snap.world.entities.some((e) => e.kind === 'marker-b-v2')).toBe(true);
     expect(snap.world.entities.some((e) => e.kind === 'marker-b')).toBe(false);
 
-    // Failed replaceLayer leaves lb@2 intact
     const badReplace = await compileLayerSource(`
       export function setup() {
         throw new Error('replace failed');
@@ -381,7 +379,6 @@ describe('SimHost & SimWorker', () => {
     expect(snap.layers[1].version).toBe(2);
     expect(snap.world.entities.some((e) => e.kind === 'marker-b-v2')).toBe(true);
 
-    // Live 50ms interrupt quarantines a spinning layer in-worker without killing worker
     const spinLive = await host.stageBatch({
       batchId: 'b-spin-live',
       layers: [
@@ -395,11 +392,9 @@ describe('SimHost & SimWorker', () => {
     expect(spinLive.ok).toBe(true);
     await waitFor(() => quarantined.some((q) => q.layerId === 'l-spin-50'), 2000);
 
-    // removeLayer removes layer cleanly
     await host.removeLayer('l-spin-50');
     expect(host.getSnapshot().layers.some((l) => l.layerId === 'l-spin-50')).toBe(false);
 
-    // replaceMatch swaps seed + layers cleanly
     await host.replaceMatch(
       'platformer',
       [{ layerId: 'imported-1', version: 1, serverCode: layerA.serverCode, enabled: true }],
@@ -447,7 +442,6 @@ describe('SimHost & SimWorker', () => {
     expect(snap.layers.find((l) => l.layerId === 'oom-1')?.status).toBe('quarantined');
     expect(snap.layers.find((l) => l.layerId === 'healthy-1')?.status).toBe('active');
 
-    // Duplicate layerId in stageBatch fails without unloading committed healthy-1
     const dupRes = await host.stageBatch({
       batchId: 'b-dup',
       layers: [{ layerId: 'healthy-1', version: 2, serverCode: healthy.serverCode }],
@@ -459,7 +453,6 @@ describe('SimHost & SimWorker', () => {
       2000,
     );
 
-    // Terminating during an active recovery boot must not produce unhandledRejection
     const unhandled: unknown[] = [];
     const onUnhandled = (reason: unknown): void => {
       unhandled.push(reason);
@@ -519,5 +512,59 @@ describe('SimHost & SimWorker', () => {
       () => Number(host.getSnapshot().world.state['l-orig']?.ticks ?? 0) > ticksBefore + 2,
       2000,
     );
+  });
+
+  it('attributes slow multi-tick memory hoarding strictly to the hoarder layer without quarantining innocent victims', async () => {
+    const host = track(new SimHost());
+    const quarantined: SimQuarantineEvent[] = [];
+    const recovered: SimRecoveredEvent[] = [];
+    host.onLayerQuarantined((e) => quarantined.push(e));
+    host.onRecovered((e) => recovered.push(e));
+
+    await host.start('arena', defaultPlayers);
+
+    const victim = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.state.ticks = (api.state.ticks || 0) + 1;
+      }
+    `);
+    const hoarder = await compileLayerSource(`
+      const hoard = [];
+      export function update(world) {
+        if (world.tick % 2 === 0 && hoard.length < 45) {
+          hoard.push('x'.repeat(2 * 1024 * 1024) + String(world.tick));
+        }
+      }
+    `);
+
+    const staged = await host.stageBatch({
+      batchId: 'b-hoard',
+      layers: [
+        { layerId: 'victim-a', version: 1, serverCode: victim.serverCode },
+        { layerId: 'hoarder', version: 1, serverCode: hoarder.serverCode },
+        { layerId: 'victim-b', version: 1, serverCode: victim.serverCode },
+      ],
+    });
+    expect(staged.ok).toBe(true);
+
+    await waitFor(() => quarantined.length >= 1, 5000);
+    expect(quarantined.map((q) => q.layerId)).toEqual(['hoarder']);
+    expect(quarantined[0].reason).toMatch(/out of memory/i);
+    expect(recovered).toHaveLength(0);
+
+    const snap = host.getSnapshot();
+    expect(snap.layers.find((l) => l.layerId === 'hoarder')?.status).toBe('quarantined');
+    expect(snap.layers.find((l) => l.layerId === 'victim-a')?.status).toBe('active');
+    expect(snap.layers.find((l) => l.layerId === 'victim-b')?.status).toBe('active');
+
+    const aTicks = Number(snap.world.state['victim-a']?.ticks ?? 0);
+    const bTicks = Number(snap.world.state['victim-b']?.ticks ?? 0);
+    await waitFor(() => {
+      const cur = host.getSnapshot();
+      return (
+        Number(cur.world.state['victim-a']?.ticks ?? 0) > aTicks + 2 &&
+        Number(cur.world.state['victim-b']?.ticks ?? 0) > bTicks + 2
+      );
+    }, 2000);
   });
 });
