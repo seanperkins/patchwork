@@ -1,0 +1,23 @@
+export { SimHost, type SimHostOptions, type SimSnapshot, type StageBatchResult } from './simHost.js';
+export {
+  HOOK_BEFORE_MOVE,
+  HOOK_CLEANUP,
+  HOOK_NONE,
+  HOOK_SETUP,
+  HOOK_UPDATE,
+  SAB_ACTIVE_HOOK_CODE,
+  SAB_ACTIVE_LAYER_IDX,
+  SAB_HEARTBEAT_SEQ,
+  SAB_STAGED_LAYER_OFFSET,
+  SAB_WORKER_READY,
+  type SimCheckpoint,
+  type SimLayerEntry,
+  type SimLayerStatus,
+  type SimLayerSummary,
+  type SimPlayerInfo,
+  type SimQuarantineEvent,
+  type SimRecoveredEvent,
+  type SimTickEvent,
+  type StageBatchLayer,
+  type StageBatchReq,
+} from './simProtocol.js';
