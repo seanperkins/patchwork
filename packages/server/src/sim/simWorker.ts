@@ -153,9 +153,6 @@ async function main(): Promise<void> {
           timeoutMs: Math.min(hookTimeoutMs, 50),
           allowEvictOther: false,
         });
-        if (res.oomEvictedLayerId && res.oomEvictedLayerId !== layer.layerId) {
-          handleOomEvictions([res.oomEvictedLayerId]);
-        }
         reconcileHookResult(targetWorld, targetShell, layer.layerId, res, false);
       } catch {
       } finally {
@@ -468,9 +465,6 @@ async function main(): Promise<void> {
             timeoutMs: hookTimeoutMs,
             allowEvictOther: false,
           });
-          if (res.oomEvictedLayerId && res.oomEvictedLayerId !== item.layerId) {
-            handleOomEvictions([res.oomEvictedLayerId], undefined, stagedWorld, stagedShell);
-          }
           const rec = reconcileHookResult(stagedWorld, stagedShell, item.layerId, res, false);
           if (!rec.ok || rec.capExceeded) {
             throw new Error(rec.error ?? 'Staged layer setup exceeded capacity');
@@ -551,9 +545,6 @@ async function main(): Promise<void> {
             timeoutMs: hookTimeoutMs,
             allowEvictOther: false,
           });
-          if (res.oomEvictedLayerId && res.oomEvictedLayerId !== layer.layerId) {
-            handleOomEvictions([res.oomEvictedLayerId]);
-          }
           const rec = reconcileHookResult(world, shellState, layer.layerId, res, false);
           if (!rec.ok) {
             layer.enabled = false;
@@ -618,9 +609,6 @@ async function main(): Promise<void> {
             timeoutMs: hookTimeoutMs,
             allowEvictOther: false,
           });
-          if (res.oomEvictedLayerId && res.oomEvictedLayerId !== layer.layerId) {
-            handleOomEvictions([res.oomEvictedLayerId]);
-          }
           const rec = reconcileHookResult(world, shellState, layer.layerId, res, false);
           if (!rec.ok) {
             layer.enabled = false;
@@ -869,9 +857,6 @@ async function main(): Promise<void> {
               timeoutMs: hookTimeoutMs,
               allowEvictOther: false,
             });
-            if (res.oomEvictedLayerId && res.oomEvictedLayerId !== layer.layerId) {
-              handleOomEvictions([res.oomEvictedLayerId], undefined, cloneWorld, cloneShell);
-            }
             const rec = reconcileHookResult(cloneWorld, cloneShell, layer.layerId, res, false);
             if (!rec.ok || rec.capExceeded) {
               ok = false;
@@ -973,9 +958,6 @@ async function main(): Promise<void> {
               timeoutMs: hookTimeoutMs,
               allowEvictOther: false,
             });
-            if (res.oomEvictedLayerId && res.oomEvictedLayerId !== msg.layerId) {
-              handleOomEvictions([res.oomEvictedLayerId], undefined, cloneWorld, cloneShell);
-            }
             const rec = reconcileHookResult(cloneWorld, cloneShell, msg.layerId, res, false);
             if (!rec.ok || rec.capExceeded) {
               ok = false;

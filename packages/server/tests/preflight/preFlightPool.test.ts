@@ -490,4 +490,76 @@ describe('PreFlightPool', () => {
     });
     expect(followUp.results[0].ok).toBe(true);
   }, 15000);
+
+  it('drops faulting or hanging active layers during pre-flight so healthy candidates still pass while bad ones still fail', async () => {
+    const { world, shellState } = makeBase();
+
+    const setupDependentActive = await compileLayerSource(`
+      const platforms = [];
+      export function setup() {
+        platforms.push({ x: 100, dir: 1 }, { x: 300, dir: -1 });
+      }
+      export function update(world, dt, inputs, api) {
+        platforms[0].x += platforms[0].dir;
+        api.state.x = platforms[0].x;
+      }
+    `);
+
+    const hangActive = await compileLayerSource(`
+      const R = /^(a+)+$/;
+      const items = new Map();
+      export function setup() {
+        items.set('ready', true);
+      }
+      export function update(world, dt, inputs, api) {
+        if (items.size === 0) {
+          R.test('a'.repeat(40) + '1');
+        }
+        api.state.ok = true;
+      }
+    `);
+
+    const good1 = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.state.n = (api.state.n || 0) + 1;
+      }
+    `);
+    const good2 = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.state.m = (api.state.m || 0) + 1;
+      }
+    `);
+    const badCand = await compileLayerSource(`
+      export function update() {
+        throw new Error('candidate bug');
+      }
+    `);
+
+    const throwOut = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [
+        { layerId: 'active-plat', serverCode: setupDependentActive.serverCode, enabled: true },
+      ],
+      candidates: [
+        { layerId: 'good-after-throw', compiled: good1 },
+        { layerId: 'bad-after-throw', compiled: badCand },
+      ],
+    });
+    expect(throwOut.results[0].ok).toBe(true);
+    expect(throwOut.results[1].ok).toBe(false);
+
+    const hangOut = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [
+        { layerId: 'active-hang', serverCode: hangActive.serverCode, enabled: true },
+      ],
+      candidates: [
+        { layerId: 'good-after-hang-1', compiled: good1 },
+        { layerId: 'good-after-hang-2', compiled: good2 },
+      ],
+    });
+    expect(hangOut.results.map((r) => r.ok)).toEqual([true, true]);
+  }, 15000);
 });

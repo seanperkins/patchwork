@@ -1,4 +1,4 @@
-import { parentPort } from 'node:worker_threads';
+import { parentPort, workerData } from 'node:worker_threads';
 import {
   CAPS,
   DEFAULT_PLAYER_HP,
@@ -56,7 +56,8 @@ export interface PreFlightWorkerRequestMsg {
 }
 
 export type PreFlightWorkerReplyMsg =
-  | { type: 'candidate_start'; jobId: number; index: number; layerId: string }
+  | { type: 'candidate_start'; jobId: number; index: number }
+  | { type: 'active_layer_dropped'; jobId: number; layerId: string }
   | {
       type: 'candidate_result';
       jobId: number;
@@ -65,7 +66,25 @@ export type PreFlightWorkerReplyMsg =
       nextBaseline?: { world: World; shellState: ShellSimState };
     }
   | { type: 'job_done'; jobId: number }
-  | { type: 'worker_fatal'; jobId: number; index: number; error: string };
+  | {
+      type: 'worker_fatal';
+      jobId: number;
+      index: number;
+      faultedActiveLayerId?: string;
+      error: string;
+    };
+
+export interface PreFlightWorkerData {
+  activeSab: SharedArrayBuffer;
+}
+
+interface ActiveLayerEntry extends PreFlightActiveLayer {
+  sabIdx: number;
+}
+
+interface ActiveTracker {
+  currentActiveLayerId?: string;
+}
 
 interface SimState {
   world: World;
@@ -270,16 +289,19 @@ interface TickStepResult {
   candMs: number;
   totalTickMs: number;
   cues: TickCues;
+  failedLayerId?: string;
   error?: string;
 }
 
 function runSingleTick(
   sandbox: QuickJsSandbox,
   sim: SimState,
-  layers: PreFlightActiveLayer[],
+  layers: ActiveLayerEntry[],
   inputs: Record<string, PlayerInput>,
   candidateId: string | null,
   stats: FairnessStats | null,
+  activeSabView: Int32Array | null,
+  activeTracker: ActiveTracker,
 ): TickStepResult {
   const tickStart = performance.now();
   sim.world.events = [];
@@ -302,12 +324,23 @@ function runSingleTick(
       if (!sandbox.hasHook(layer.layerId, 'beforeMove')) continue;
       const before = stats ? snapshotHpAlive(sim.world) : null;
       const t0 = performance.now();
-      const res = sandbox.runHook(layer.layerId, 'beforeMove', {
-        dt: DT,
-        inputs: hookInputs,
-        timeoutMs: SINGLE_HOOK_TIMEOUT_MS,
-        allowEvictOther: false,
-      });
+      const isCandidate = layer.layerId === candidateId;
+      activeTracker.currentActiveLayerId = isCandidate ? undefined : layer.layerId;
+      if (activeSabView) {
+        Atomics.store(activeSabView, 0, isCandidate ? -1 : layer.sabIdx);
+      }
+      let res;
+      try {
+        res = sandbox.runHook(layer.layerId, 'beforeMove', {
+          dt: DT,
+          inputs: hookInputs,
+          timeoutMs: SINGLE_HOOK_TIMEOUT_MS,
+          allowEvictOther: false,
+        });
+        activeTracker.currentActiveLayerId = undefined;
+      } finally {
+        if (activeSabView) Atomics.store(activeSabView, 0, -1);
+      }
       if (res.oomEvictedLayerId) {
         return {
           ok: false,
@@ -315,6 +348,7 @@ function runSingleTick(
           candMs,
           totalTickMs: performance.now() - tickStart,
           cues,
+          failedLayerId: layer.layerId,
           error: `[${layer.layerId}.beforeMove] ${res.error ?? 'Memory limit exceeded'}`,
         };
       }
@@ -338,6 +372,7 @@ function runSingleTick(
           candMs,
           totalTickMs: performance.now() - tickStart,
           cues,
+          failedLayerId: layer.layerId,
           error: `[${layer.layerId}.beforeMove] ${rec.error ?? 'Hook failed'}`,
         };
       }
@@ -357,12 +392,23 @@ function runSingleTick(
       if (!sandbox.hasHook(layer.layerId, 'update')) continue;
       const before = stats ? snapshotHpAlive(sim.world) : null;
       const t0 = performance.now();
-      const res = sandbox.runHook(layer.layerId, 'update', {
-        dt: DT,
-        inputs: hookInputs,
-        timeoutMs: SINGLE_HOOK_TIMEOUT_MS,
-        allowEvictOther: false,
-      });
+      const isCandidate = layer.layerId === candidateId;
+      activeTracker.currentActiveLayerId = isCandidate ? undefined : layer.layerId;
+      if (activeSabView) {
+        Atomics.store(activeSabView, 0, isCandidate ? -1 : layer.sabIdx);
+      }
+      let res;
+      try {
+        res = sandbox.runHook(layer.layerId, 'update', {
+          dt: DT,
+          inputs: hookInputs,
+          timeoutMs: SINGLE_HOOK_TIMEOUT_MS,
+          allowEvictOther: false,
+        });
+        activeTracker.currentActiveLayerId = undefined;
+      } finally {
+        if (activeSabView) Atomics.store(activeSabView, 0, -1);
+      }
       if (res.oomEvictedLayerId) {
         return {
           ok: false,
@@ -370,6 +416,7 @@ function runSingleTick(
           candMs,
           totalTickMs: performance.now() - tickStart,
           cues,
+          failedLayerId: layer.layerId,
           error: `[${layer.layerId}.update] ${res.error ?? 'Memory limit exceeded'}`,
         };
       }
@@ -393,6 +440,7 @@ function runSingleTick(
           candMs,
           totalTickMs: performance.now() - tickStart,
           cues,
+          failedLayerId: layer.layerId,
           error: `[${layer.layerId}.update] ${rec.error ?? 'Hook failed'}`,
         };
       }
@@ -416,12 +464,14 @@ function isWasmAbortError(err: unknown): boolean {
 
 async function runBatchStreaming(
   msg: PreFlightWorkerRequestMsg,
+  activeSabView: Int32Array | null,
   post: (reply: PreFlightWorkerReplyMsg) => void,
 ): Promise<void> {
   const { jobId, startIndex, alreadyNormalized, req } = msg;
   const sandbox = await QuickJsSandbox.create();
   let currentIndex = startIndex;
   let wasmAborted = false;
+  const activeTracker: ActiveTracker = {};
 
   try {
     let acceptedBaseline: SimState = alreadyNormalized
@@ -430,26 +480,63 @@ async function runBatchStreaming(
           shellState: structuredClone(req.baseShellState),
         }
       : normalizeBaseline(req.baseWorld, req.baseShellState);
-    const acceptedLayers: PreFlightActiveLayer[] = req.activeLayers
-      .filter((l) => l.enabled)
-      .map((l) => ({ ...l }));
+    const acceptedLayers: ActiveLayerEntry[] = [];
+    const rawActive = req.activeLayers.filter((l) => l.enabled).map((l) => ({ ...l }));
+    let nextSabIdx = 0;
 
-    for (const layer of acceptedLayers) {
-      sandbox.loadLayer(layer.layerId, layer.serverCode, SINGLE_HOOK_TIMEOUT_MS, {
-        allowEvictOther: false,
-      });
+    for (const layer of rawActive) {
+      const sabIdx = nextSabIdx++;
+      activeTracker.currentActiveLayerId = layer.layerId;
+      if (activeSabView) Atomics.store(activeSabView, 0, sabIdx);
+      try {
+        sandbox.loadLayer(layer.layerId, layer.serverCode, SINGLE_HOOK_TIMEOUT_MS, {
+          allowEvictOther: false,
+        });
+        acceptedLayers.push({ ...layer, sabIdx });
+        activeTracker.currentActiveLayerId = undefined;
+      } catch (err) {
+        if (isWasmAbortError(err)) throw err;
+        activeTracker.currentActiveLayerId = undefined;
+        post({ type: 'active_layer_dropped', jobId, layerId: layer.layerId });
+      } finally {
+        if (activeSabView) Atomics.store(activeSabView, 0, -1);
+      }
     }
 
     for (let offset = 0; offset < req.candidates.length; offset++) {
       const cand = req.candidates[offset];
       currentIndex = startIndex + offset;
-      post({ type: 'candidate_start', jobId, index: currentIndex, layerId: cand.layerId });
+      post({ type: 'candidate_start', jobId, index: currentIndex });
 
       try {
-        const result = validateSingleCandidate(sandbox, acceptedBaseline, acceptedLayers, cand);
+        let result = validateSingleCandidate(
+          sandbox,
+          acceptedBaseline,
+          acceptedLayers,
+          cand,
+          activeSabView,
+          activeTracker,
+        );
+        while (!result.ok && result.faultedActiveLayerId) {
+          const dropId = result.faultedActiveLayerId;
+          const dropIdx = acceptedLayers.findIndex((l) => l.layerId === dropId);
+          if (dropIdx < 0) break;
+          acceptedLayers.splice(dropIdx, 1);
+          sandbox.unloadLayer(dropId);
+          post({ type: 'active_layer_dropped', jobId, layerId: dropId });
+          result = validateSingleCandidate(
+            sandbox,
+            acceptedBaseline,
+            acceptedLayers,
+            cand,
+            activeSabView,
+            activeTracker,
+          );
+        }
+
         if (result.ok && result.nextBaseline && result.acceptedEntry) {
           acceptedBaseline = result.nextBaseline;
-          acceptedLayers.push(result.acceptedEntry);
+          acceptedLayers.push({ ...result.acceptedEntry, sabIdx: nextSabIdx++ });
           post({
             type: 'candidate_result',
             jobId,
@@ -467,6 +554,7 @@ async function runBatchStreaming(
                 type: 'worker_fatal',
                 jobId,
                 index: currentIndex,
+                faultedActiveLayerId: activeTracker.currentActiveLayerId,
                 error: result.error ?? (unloadErr instanceof Error ? unloadErr.message : String(unloadErr)),
               });
               return;
@@ -487,7 +575,13 @@ async function runBatchStreaming(
         const errMsg = err instanceof Error ? err.message : String(err);
         if (isWasmAbortError(err)) {
           wasmAborted = true;
-          post({ type: 'worker_fatal', jobId, index: currentIndex, error: errMsg });
+          post({
+            type: 'worker_fatal',
+            jobId,
+            index: currentIndex,
+            faultedActiveLayerId: activeTracker.currentActiveLayerId,
+            error: errMsg,
+          });
           return;
         }
         try {
@@ -495,7 +589,13 @@ async function runBatchStreaming(
         } catch (unloadErr) {
           if (isWasmAbortError(unloadErr)) {
             wasmAborted = true;
-            post({ type: 'worker_fatal', jobId, index: currentIndex, error: errMsg });
+            post({
+              type: 'worker_fatal',
+              jobId,
+              index: currentIndex,
+              faultedActiveLayerId: activeTracker.currentActiveLayerId,
+              error: errMsg,
+            });
             return;
           }
         }
@@ -515,9 +615,11 @@ async function runBatchStreaming(
       type: 'worker_fatal',
       jobId,
       index: currentIndex,
+      faultedActiveLayerId: activeTracker.currentActiveLayerId,
       error: err instanceof Error ? err.message : String(err),
     });
   } finally {
+    if (activeSabView) Atomics.store(activeSabView, 0, -1);
     if (wasmAborted) {
       process.exit(1);
     }
@@ -532,17 +634,21 @@ async function runBatchStreaming(
 function validateSingleCandidate(
   sandbox: QuickJsSandbox,
   acceptedBaseline: SimState,
-  acceptedLayers: PreFlightActiveLayer[],
+  acceptedLayers: ActiveLayerEntry[],
   cand: PreFlightCandidate,
+  activeSabView: Int32Array | null,
+  activeTracker: ActiveTracker,
 ): {
   ok: boolean;
   error?: string;
+  faultedActiveLayerId?: string;
   p95Ms?: number;
   nextBaseline?: SimState;
   acceptedEntry?: PreFlightActiveLayer;
 } {
   const wallStart = performance.now();
   let candHookBudgetMs = 0;
+  activeTracker.currentActiveLayerId = undefined;
 
   try {
     sandbox.loadLayer(cand.layerId, cand.compiled.serverCode, SINGLE_HOOK_TIMEOUT_MS, {
@@ -603,8 +709,17 @@ function validateSingleCandidate(
       makeIdleInputs(baselineSim.world),
       null,
       baseStats,
+      activeSabView,
+      activeTracker,
     );
     if (!step.ok) {
+      if (step.failedLayerId) {
+        return {
+          ok: false,
+          faultedActiveLayerId: step.failedLayerId,
+          error: `Baseline simulation failed: ${step.error}`,
+        };
+      }
       return { ok: false, error: `Baseline simulation failed: ${step.error}` };
     }
     if (performance.now() - wallStart > CANDIDATE_WALL_TIMEOUT_MS) {
@@ -613,10 +728,11 @@ function validateSingleCandidate(
   }
 
   const candidateSim = structuredClone(setupState);
-  const candEntry: PreFlightActiveLayer = {
+  const candEntry: ActiveLayerEntry = {
     layerId: cand.layerId,
     serverCode: cand.compiled.serverCode,
     enabled: true,
+    sabIdx: -1,
   };
   const stackedLayers = [...acceptedLayers, candEntry];
   const candTickSamples: number[] = [];
@@ -632,12 +748,19 @@ function validateSingleCandidate(
       makeIdleInputs(candidateSim.world),
       cand.layerId,
       candStats,
+      activeSabView,
+      activeTracker,
     );
     candHookBudgetMs += step.candMs;
     candTickSamples.push(step.candMs);
     totalTickSamples.push(step.totalTickMs);
 
-    if (!step.ok) return { ok: false, error: step.error };
+    if (!step.ok) {
+      if (step.failedLayerId && step.failedLayerId !== cand.layerId) {
+        return { ok: false, faultedActiveLayerId: step.failedLayerId, error: step.error };
+      }
+      return { ok: false, error: step.error };
+    }
     if (step.capExceeded) return { ok: false, error: 'Cap exceeded during idle simulation' };
     if (candHookBudgetMs > CANDIDATE_HOOK_BUDGET_MS) {
       return { ok: false, error: `Candidate exceeded ${CANDIDATE_HOOK_BUDGET_MS}ms cumulative hook budget` };
@@ -677,12 +800,19 @@ function validateSingleCandidate(
       makeSyntheticInputs(candidateSim.world, t),
       cand.layerId,
       null,
+      activeSabView,
+      activeTracker,
     );
     candHookBudgetMs += step.candMs;
     candTickSamples.push(step.candMs);
     totalTickSamples.push(step.totalTickMs);
 
-    if (!step.ok) return { ok: false, error: step.error };
+    if (!step.ok) {
+      if (step.failedLayerId && step.failedLayerId !== cand.layerId) {
+        return { ok: false, faultedActiveLayerId: step.failedLayerId, error: step.error };
+      }
+      return { ok: false, error: step.error };
+    }
     if (step.capExceeded) return { ok: false, error: 'Cap exceeded during synthetic simulation' };
     if (candHookBudgetMs > CANDIDATE_HOOK_BUDGET_MS) {
       return { ok: false, error: `Candidate exceeded ${CANDIDATE_HOOK_BUDGET_MS}ms cumulative hook budget` };
@@ -780,7 +910,10 @@ function validateSingleCandidate(
 
 if (parentPort) {
   const port = parentPort;
+  const data = workerData as PreFlightWorkerData | undefined;
+  const activeSabView = data?.activeSab ? new Int32Array(data.activeSab) : null;
+  if (activeSabView) Atomics.store(activeSabView, 0, -1);
   port.on('message', (msg: PreFlightWorkerRequestMsg) => {
-    void runBatchStreaming(msg, (reply) => port.postMessage(reply));
+    void runBatchStreaming(msg, activeSabView, (reply) => port.postMessage(reply));
   });
 }

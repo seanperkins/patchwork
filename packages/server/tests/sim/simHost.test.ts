@@ -790,11 +790,11 @@ describe('SimHost & SimWorker', () => {
     const nearCapHolder = await compileLayerSource(`
       const held = [];
       export function setup() {
-        for (let i = 0; i < 28; i++) held.push('k'.repeat(100 * 1024) + String(i));
+        for (let i = 0; i < 33; i++) held.push('k'.repeat(100 * 1024) + String(i));
       }
     `);
     const fillRes = await host.stageBatch({
-      batchId: 'b-fill-318',
+      batchId: 'b-fill-319',
       layers: [{ layerId: 'c5', version: 1, serverCode: nearCapHolder.serverCode }],
     });
     expect(fillRes.ok).toBe(true);
@@ -806,5 +806,84 @@ describe('SimHost & SimWorker', () => {
     expect(innocentRes.ok).toBe(true);
     expect(quarantined.length).toBeGreaterThanOrEqual(1);
     expect(host.getSnapshot().layers.find((l) => l.layerId === 'innocent-new')?.status).toBe('active');
+  });
+
+  it('does not silently evict committed layers when a staged layer throws at top level near the 32 MB cap', async () => {
+    const host = track(new SimHost({ hookTimeoutMs: 500 }));
+    const quarantined: SimQuarantineEvent[] = [];
+    host.onLayerQuarantined((e) => quarantined.push(e));
+
+    await host.start('arena', defaultPlayers);
+
+    const makeHolder = (hundredKbChunks: number) =>
+      compileLayerSource(`
+        const held = [];
+        export function setup() {
+          for (let i = 0; i < ${hundredKbChunks}; i++) {
+            held.push('m'.repeat(100 * 1024) + String(i));
+          }
+        }
+        export function update(world, dt, inputs, api) {
+          api.state.ticks = (api.state.ticks || 0) + 1;
+        }
+      `);
+
+    const [h1, h2, h3, h4, smallFill] = await Promise.all([
+      makeHolder(74),
+      makeHolder(74),
+      makeHolder(74),
+      makeHolder(74),
+      makeHolder(24),
+    ]);
+
+    const committed = await host.stageBatch({
+      batchId: 'b-near-cap',
+      layers: [
+        { layerId: 'h1', version: 1, serverCode: h1.serverCode },
+        { layerId: 'h2', version: 1, serverCode: h2.serverCode },
+        { layerId: 'h3', version: 1, serverCode: h3.serverCode },
+        { layerId: 'h4', version: 1, serverCode: h4.serverCode },
+        { layerId: 'h5', version: 1, serverCode: smallFill.serverCode },
+      ],
+    });
+    expect(committed.ok).toBe(true);
+
+    const throwingLayer = await compileLayerSource(`
+      const failNow = (() => { throw new Error('top-level init boom'); })();
+      export function update(world, dt, inputs, api) {
+        api.state.x = failNow;
+      }
+    `);
+
+    const failedStage = await host.stageBatch({
+      batchId: 'b-top-throw',
+      layers: [{ layerId: 'top-throw', version: 1, serverCode: throwingLayer.serverCode }],
+    });
+    expect(failedStage.ok).toBe(false);
+    expect(quarantined).toHaveLength(0);
+
+    const snapBefore = host.getSnapshot();
+    const beforeCounts = ['h1', 'h2', 'h3', 'h4', 'h5'].map((id) =>
+      Number(snapBefore.world.state[id]?.ticks ?? 0),
+    );
+    await waitFor(() => {
+      const cur = host.getSnapshot();
+      return ['h1', 'h2', 'h3', 'h4', 'h5'].every(
+        (id, i) => Number(cur.world.state[id]?.ticks ?? 0) > beforeCounts[i] + 2,
+      );
+    }, 2000);
+
+    // Confirm the room was genuinely at the 32 MB cap: a valid small drop now triggers an explicit quarantine
+    const validDrop = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.state.ok = true;
+      }
+    `);
+    const validRes = await host.stageBatch({
+      batchId: 'b-valid-after-throw',
+      layers: [{ layerId: 'valid-after-throw', version: 1, serverCode: validDrop.serverCode }],
+    });
+    expect(validRes.ok).toBe(true);
+    expect(quarantined.length).toBeGreaterThanOrEqual(1);
   });
 });
