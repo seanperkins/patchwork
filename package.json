@@ -1,0 +1,18 @@
+{
+  "name": "patchwork",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w packages/shared && npm run build -w packages/server && npm run build -w packages/client",
+    "typecheck": "npm run build -w packages/shared && npm run typecheck -w packages/server && npm run typecheck -w packages/client",
+    "test": "npm run build -w packages/shared && npm run test -w packages/shared && npm run test -w packages/server && npm run test -w packages/client"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.0",
+    "vitest": "^3.1.0"
+  }
+}

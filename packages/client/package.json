@@ -1,0 +1,18 @@
+{
+  "name": "@patchwork/client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "vite build",
+    "typecheck": "if [ -d src ]; then tsc -p tsconfig.json --noEmit; fi",
+    "test": "vitest run --passWithNoTests"
+  },
+  "dependencies": {
+    "@patchwork/shared": "0.1.0"
+  },
+  "devDependencies": {
+    "jsdom": "^26.0.0",
+    "vite": "^6.3.0"
+  }
+}
