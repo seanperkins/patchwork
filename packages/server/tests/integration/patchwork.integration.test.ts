@@ -1,3 +1,4 @@
+import http from 'node:http';
 import net from 'node:net';
 import { afterEach, describe, expect, it } from 'vitest';
 import WebSocket from 'ws';
@@ -9,6 +10,7 @@ import {
 } from '@patchwork/shared';
 import {
   MockGenerator,
+  createGeneratorFromEnv,
   type GenerationContext,
   type GenerationOutcome,
   type LayerGenerator,
@@ -1784,5 +1786,121 @@ export function update() {}
     );
     expect(undone.layers).toHaveLength(0);
     hangCookResolve?.();
+  });
+
+  it('connects to a local OpenAI-compatible LLM server end-to-end and fails fast on unreachable local servers', async () => {
+    const requests: Array<{
+      method: string | undefined;
+      url: string | undefined;
+      auth: string | undefined;
+      body?: Record<string, unknown>;
+    }> = [];
+
+    const llmServer = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', (c: Buffer) => chunks.push(c));
+      req.on('end', () => {
+        const rawBody = Buffer.concat(chunks).toString('utf8');
+        let parsedBody: Record<string, unknown> | undefined;
+        if (rawBody) {
+          try {
+            parsedBody = JSON.parse(rawBody) as Record<string, unknown>;
+          } catch {
+            // ignore
+          }
+        }
+        requests.push({
+          method: req.method,
+          url: req.url,
+          auth: req.headers.authorization,
+          body: parsedBody,
+        });
+
+        if (req.method === 'GET' && req.url === '/v1/models') {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ object: 'list', data: [{ id: 'qwen2.5-coder:14b' }] }));
+          return;
+        }
+        if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+          const source = makeSimpleLayerSource('local_llm_layer');
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(
+            JSON.stringify({
+              id: 'chatcmpl-local-1',
+              choices: [{ message: { role: 'assistant', content: `\`\`\`js\n${source}\n\`\`\`` } }],
+            }),
+          );
+          return;
+        }
+        res.writeHead(404);
+        res.end('not found');
+      });
+    });
+
+    await new Promise<void>((resolve) => llmServer.listen(0, '127.0.0.1', () => resolve()));
+    const llmAddr = llmServer.address() as net.AddressInfo;
+
+    try {
+      const localGen = createGeneratorFromEnv({
+        CHAOS_PROVIDER: 'local',
+        CHAOS_API_BASE_URL: `http://127.0.0.1:${llmAddr.port}/v1`,
+        CHAOS_MODEL: 'qwen2.5-coder:14b',
+      });
+
+      const srv = await startServer({ generator: localGen });
+
+      // Startup probe hit /v1/models without Authorization header
+      expect(requests.some((r) => r.method === 'GET' && r.url === '/v1/models' && r.auth === undefined)).toBe(true);
+
+      // /healthz reports provider: 'local'
+      const healthRes = await fetch(`http://127.0.0.1:${srv.port}/healthz`);
+      expect(healthRes.status).toBe(200);
+      expect(await healthRes.json()).toMatchObject({ ok: true, provider: 'local' });
+
+      // Run a real Secret Drop turn against the local OpenAI-compatible server
+      const host = await connectClient(srv.port);
+      host.send({
+        type: 'room:create',
+        playerName: 'Host',
+        seed: 'arena',
+        mode: 'exquisite_corpse',
+        revealMode: 'secret',
+      });
+      await host.waitFor((m) => m.type === 'room:joined');
+      host.send({ type: 'room:start' });
+      await host.waitFor((m) => m.type === 'room:phase' && m.phase === 'plotting');
+
+      host.send({ type: 'turn:submit_prompt', prompt: 'neon bumper orbs' });
+      const manifest = await host.waitFor<Extract<ServerMessage, { type: 'layer:manifest' }>>(
+        (m) => m.type === 'layer:manifest' && m.layers.length === 1,
+        8000,
+      );
+      expect(manifest.layers[0].status).toBe('active');
+      expect(manifest.layers[0].revealed).toBe(false);
+
+      const chatReq = requests.find((r) => r.method === 'POST' && r.url === '/v1/chat/completions');
+      expect(chatReq).toBeDefined();
+      expect(chatReq?.auth).toBeUndefined();
+      expect(chatReq?.body?.model).toBe('qwen2.5-coder:14b');
+      expect(chatReq?.body?.max_tokens).toBe(4096);
+      expect(chatReq?.body?.max_completion_tokens).toBeUndefined();
+    } finally {
+      await new Promise<void>((resolve) => llmServer.close(() => resolve()));
+    }
+
+    // Closed loopback port fails fast during startup probe before binding
+    const probeSocket = net.createServer();
+    await new Promise<void>((resolve) => probeSocket.listen(0, '127.0.0.1', () => resolve()));
+    const closedPort = (probeSocket.address() as net.AddressInfo).port;
+    await new Promise<void>((resolve) => probeSocket.close(() => resolve()));
+
+    const brokenLocalGen = createGeneratorFromEnv({
+      CHAOS_PROVIDER: 'local',
+      CHAOS_API_BASE_URL: `http://127.0.0.1:${closedPort}/v1`,
+      CHAOS_MODEL: 'qwen2.5-coder:14b',
+    });
+    await expect(
+      createPatchworkServer({ port: 0, generator: brokenLocalGen }),
+    ).rejects.toThrow(/not reachable/i);
   });
 });

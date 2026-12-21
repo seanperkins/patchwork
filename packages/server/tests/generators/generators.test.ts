@@ -20,7 +20,13 @@ import {
   type GenerationContext,
 } from '../../src/generators/index.js';
 import { EXAMPLE_LAYER } from '../../src/generators/promptBuilder.js';
-import { extractText } from '../../src/generators/apiGenerator.js';
+import {
+  DEFAULT_LOCAL_BASE_URL,
+  LOCAL_API_ATTEMPT_TIMEOUT_MS,
+  extractText,
+  normalizeOpenAiBaseUrl,
+  parseApiTimeoutMs,
+} from '../../src/generators/apiGenerator.js';
 import { defaultHelp } from '../../src/generators/cliGenerator.js';
 
 const NEVER = new AbortController().signal;
@@ -892,6 +898,230 @@ describe('ApiGenerator', () => {
       createGeneratorFromEnv({ CHAOS_PROVIDER: 'api', CHAOS_API_PROVIDER: 'gemini', GEMINI_API_KEY: 'k', CHAOS_MODEL: 'bad model!' }),
     ).toThrow(/CHAOS_MODEL/);
     expect(createGeneratorFromEnv({ CHAOS_PROVIDER: 'api', CHAOS_API_PROVIDER: 'gemini', GEMINI_API_KEY: 'k' }).name).toBe('api:gemini');
+  });
+
+  it('normalizes OpenAI-compatible base URLs and rejects unsafe schemes, credentials, or query strings', () => {
+    expect(normalizeOpenAiBaseUrl('http://127.0.0.1:11434/v1')).toEqual({
+      origin: 'http://127.0.0.1:11434',
+      chatUrl: 'http://127.0.0.1:11434/v1/chat/completions',
+      modelsUrl: 'http://127.0.0.1:11434/v1/models',
+      isLoopback: true,
+    });
+    expect(normalizeOpenAiBaseUrl('http://localhost:1234/v1///')).toEqual({
+      origin: 'http://localhost:1234',
+      chatUrl: 'http://localhost:1234/v1/chat/completions',
+      modelsUrl: 'http://localhost:1234/v1/models',
+      isLoopback: true,
+    });
+    expect(normalizeOpenAiBaseUrl('http://[::1]:8080/v1/chat/completions')).toEqual({
+      origin: 'http://[::1]:8080',
+      chatUrl: 'http://[::1]:8080/v1/chat/completions',
+      modelsUrl: 'http://[::1]:8080/v1/models',
+      isLoopback: true,
+    });
+    expect(normalizeOpenAiBaseUrl('https://llm.example.com/openai/v1')).toEqual({
+      origin: 'https://llm.example.com',
+      chatUrl: 'https://llm.example.com/openai/v1/chat/completions',
+      modelsUrl: 'https://llm.example.com/openai/v1/models',
+      isLoopback: false,
+    });
+
+    for (const bad of [
+      '',
+      '   ',
+      'not-a-url',
+      'file:///etc/passwd',
+      'ftp://127.0.0.1:11434/v1',
+      'http://user:pass@127.0.0.1:11434/v1',
+      'http://127.0.0.1:11434/v1?key=1',
+      'http://127.0.0.1:11434/v1#frag',
+    ]) {
+      expect(() => normalizeOpenAiBaseUrl(bad), bad).toThrow(/CHAOS_API_BASE_URL/);
+    }
+  });
+
+  it('supports local OpenAI-compatible servers without an API key, omits Authorization, and uses max_tokens', async () => {
+    const fetchImpl = vi.fn(async () => okResponse({ choices: [{ message: { content: MODULE } }] }));
+    const gen = new ApiGenerator({
+      provider: 'openai',
+      model: 'qwen2.5-coder:14b',
+      apiKey: '',
+      baseUrl: 'http://127.0.0.1:11434/v1',
+      name: 'local',
+      fetchImpl,
+    });
+    expect(gen.name).toBe('local');
+    expect(await gen.generate(ctxOf('floor is lava'), NEVER)).toEqual({ status: 'ok', source: MODULE });
+
+    const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    expect(url).toBe('http://127.0.0.1:11434/v1/chat/completions');
+    expect((init.headers as Record<string, string>).authorization).toBeUndefined();
+    const body = JSON.parse(init.body as string);
+    expect(body.model).toBe('qwen2.5-coder:14b');
+    expect(body.max_tokens).toBe(4096);
+    expect(body.max_completion_tokens).toBeUndefined();
+  });
+
+  it('sends Bearer auth on local/custom endpoints when a key is provided and keeps max_completion_tokens for default OpenAI', async () => {
+    const customFetch = vi.fn(async () => okResponse({ choices: [{ message: { content: MODULE } }] }));
+    const custom = new ApiGenerator({
+      provider: 'openai',
+      model: 'local-model',
+      apiKey: 'local-secret',
+      baseUrl: 'http://localhost:1234/v1',
+      fetchImpl: customFetch,
+    });
+    await custom.generate(ctxOf('sharks'), NEVER);
+    const [, customInit] = customFetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect((customInit.headers as Record<string, string>).authorization).toBe('Bearer local-secret');
+
+    const cloudFetch = vi.fn(async () => okResponse({ choices: [{ message: { content: MODULE } }] }));
+    const cloud = new ApiGenerator({
+      provider: 'openai',
+      model: 'gpt-4.1-mini',
+      apiKey: 'o-key',
+      fetchImpl: cloudFetch,
+    });
+    await cloud.generate(ctxOf('sharks'), NEVER);
+    const [, cloudInit] = cloudFetch.mock.calls[0] as unknown as [string, RequestInit];
+    const cloudBody = JSON.parse(cloudInit.body as string);
+    expect(cloudBody.max_completion_tokens).toBe(4096);
+    expect(cloudBody.max_tokens).toBeUndefined();
+  });
+
+  it('requires an API key for non-loopback custom base URLs unless allowNoKey is enabled and rejects baseUrl for non-OpenAI', () => {
+    expect(
+      () =>
+        new ApiGenerator({
+          provider: 'openai',
+          model: 'm',
+          apiKey: '',
+          baseUrl: 'https://llm.example.com/v1',
+        }),
+    ).toThrow(/OPENAI_API_KEY/);
+
+    expect(
+      () =>
+        new ApiGenerator({
+          provider: 'openai',
+          model: 'm',
+          apiKey: '',
+          baseUrl: 'https://llm.example.com/v1',
+          allowNoKey: true,
+        }),
+    ).not.toThrow();
+
+    expect(
+      () =>
+        new ApiGenerator({
+          provider: 'anthropic',
+          model: 'claude-sonnet-5-5',
+          apiKey: 'sk-test',
+          baseUrl: 'http://127.0.0.1:11434/v1',
+        }),
+    ).toThrow(/CHAOS_API_BASE_URL/);
+  });
+
+  it('probes custom/local servers via GET /models, accepts any HTTP response, and fails fast on network errors', async () => {
+    const cancel200 = vi.fn(async () => undefined);
+    const okFetch = vi.fn(async () => ({ ok: true, status: 200, body: { cancel: cancel200 } }) as unknown as Response);
+    const genOk = new ApiGenerator({
+      provider: 'openai',
+      model: 'qwen2.5-coder:14b',
+      apiKey: '',
+      baseUrl: DEFAULT_LOCAL_BASE_URL,
+      fetchImpl: okFetch,
+    });
+    await expect(genOk.probe()).resolves.toBeUndefined();
+    expect(okFetch).toHaveBeenCalledWith(
+      'http://127.0.0.1:11434/v1/models',
+      expect.objectContaining({ method: 'GET', headers: {} }),
+    );
+    expect(cancel200).toHaveBeenCalledTimes(1);
+
+    const cancel404 = vi.fn(async () => undefined);
+    const notFoundFetch = vi.fn(async () => ({ ok: false, status: 404, body: { cancel: cancel404 } }) as unknown as Response);
+    const gen404 = new ApiGenerator({
+      provider: 'openai',
+      model: 'qwen2.5-coder:14b',
+      apiKey: 'tok',
+      baseUrl: 'http://127.0.0.1:8080/v1',
+      fetchImpl: notFoundFetch,
+    });
+    await expect(gen404.probe()).resolves.toBeUndefined();
+    expect(notFoundFetch).toHaveBeenCalledWith(
+      'http://127.0.0.1:8080/v1/models',
+      expect.objectContaining({ method: 'GET', headers: { authorization: 'Bearer tok' } }),
+    );
+    expect(cancel404).toHaveBeenCalledTimes(1);
+
+    const downFetch = vi.fn(async () => {
+      throw new Error('connect ECONNREFUSED 127.0.0.1:11434');
+    });
+    const genDown = new ApiGenerator({
+      provider: 'openai',
+      model: 'qwen2.5-coder:14b',
+      apiKey: '',
+      baseUrl: DEFAULT_LOCAL_BASE_URL,
+      fetchImpl: downFetch,
+    });
+    await expect(genDown.probe()).rejects.toThrow(/not reachable.*127\.0\.0\.1:11434/i);
+
+    // Standard cloud API probe is a no-op (does not hit /models)
+    const cloudFetch = vi.fn();
+    const cloud = new ApiGenerator({ provider: 'openai', model: 'gpt-4.1-mini', apiKey: 'k', fetchImpl: cloudFetch });
+    await expect(cloud.probe()).resolves.toBeUndefined();
+    expect(cloudFetch).not.toHaveBeenCalled();
+  });
+
+  it('wires CHAOS_PROVIDER=local and CHAOS_API_BASE_URL + CHAOS_API_TIMEOUT_MS via createGeneratorFromEnv', () => {
+    expect(() => createGeneratorFromEnv({ CHAOS_PROVIDER: 'local' })).toThrow(/CHAOS_MODEL/);
+
+    const local = createGeneratorFromEnv({
+      CHAOS_PROVIDER: 'local',
+      CHAOS_MODEL: 'qwen2.5-coder:14b',
+    }) as ApiGenerator;
+    expect(local.name).toBe('local');
+    expect(LOCAL_API_ATTEMPT_TIMEOUT_MS).toBe(45_000);
+    expect(parseApiTimeoutMs(undefined, 45_000)).toBe(45_000);
+    expect(parseApiTimeoutMs('100', 45_000)).toBe(5_000);
+    expect(parseApiTimeoutMs('999999', 45_000)).toBe(60_000);
+    expect(parseApiTimeoutMs('30000', 45_000)).toBe(30_000);
+    expect(() => parseApiTimeoutMs('0', 45_000)).toThrow(/CHAOS_API_TIMEOUT_MS/);
+
+    const lmStudio = createGeneratorFromEnv({
+      CHAOS_PROVIDER: 'api',
+      CHAOS_API_PROVIDER: 'openai',
+      CHAOS_API_BASE_URL: 'http://127.0.0.1:1234/v1',
+      CHAOS_MODEL: 'qwen2.5-coder-14b-instruct',
+      CHAOS_API_TIMEOUT_MS: '999999',
+    });
+    expect(lmStudio.name).toBe('api:openai-compat');
+
+    expect(() =>
+      createGeneratorFromEnv({
+        CHAOS_PROVIDER: 'local',
+        CHAOS_MODEL: 'qwen2.5-coder:14b',
+        CHAOS_API_TIMEOUT_MS: 'not-a-number',
+      }),
+    ).toThrow(/CHAOS_API_TIMEOUT_MS/);
+
+    expect(() =>
+      createGeneratorFromEnv({
+        CHAOS_PROVIDER: 'local',
+        CHAOS_MODEL: 'qwen2.5-coder:14b',
+        CHAOS_API_BASE_URL: 'https://remote.example.com/v1',
+      }),
+    ).toThrow(/OPENAI_API_KEY/);
+
+    expect(
+      createGeneratorFromEnv({
+        CHAOS_PROVIDER: 'local',
+        CHAOS_MODEL: 'qwen2.5-coder:14b',
+        CHAOS_API_BASE_URL: 'https://remote.example.com/v1',
+        CHAOS_API_ALLOW_NO_KEY: '1',
+      }).name,
+    ).toBe('local');
   });
 });
 
