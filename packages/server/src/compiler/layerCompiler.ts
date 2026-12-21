@@ -101,6 +101,7 @@ async function convertEsmToCjs(esmCode: string, label: string): Promise<string> 
       loader: 'js',
       target: 'es2022',
       legalComments: 'none',
+      banner: '"use strict";\n',
     });
     return result.code;
   } catch (err) {

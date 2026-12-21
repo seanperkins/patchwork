@@ -62,6 +62,14 @@ export const FORBIDDEN_GLOBALS = new Set([
   'setInterval',
   'setImmediate',
   'queueMicrotask',
+  'postMessage',
+  'onmessage',
+  'onmessageerror',
+  'addEventListener',
+  'removeEventListener',
+  'dispatchEvent',
+  'close',
+  'importScripts',
 ]);
 
 const FORBIDDEN_PROPS = new Set(['constructor', '__proto__', 'prototype']);
@@ -197,12 +205,26 @@ function extractMetaFromAst(ast: AnyNode): LayerMeta {
 }
 
 function getMemberPropertyName(node: AnyNode): string | null {
-  if (node.type !== 'MemberExpression') return null;
-  if (!node.computed) {
-    const prop = node.property as AnyNode;
+  let cur: AnyNode = node;
+  while (cur.type === 'ChainExpression') {
+    cur = cur.expression as AnyNode;
+  }
+  if (cur.type !== 'MemberExpression') return null;
+  if (!cur.computed) {
+    const prop = cur.property as AnyNode;
     return prop.type === 'Identifier' ? (prop.name as string) : null;
   }
-  return evalConstString(node.property as AnyNode);
+  return evalConstString(cur.property as AnyNode);
+}
+
+function getPropertyKeyName(prop: AnyNode): string | null {
+  const key = prop.key as AnyNode;
+  if (!prop.computed) {
+    if (key.type === 'Identifier') return key.name as string;
+    if (key.type === 'Literal' && typeof key.value === 'string') return key.value;
+    return null;
+  }
+  return evalConstString(key);
 }
 
 function walkAll(node: unknown, visit: (n: AnyNode) => void): void {
@@ -235,6 +257,74 @@ function isAsyncOrGeneratorFn(node: AnyNode | null | undefined): boolean {
   return false;
 }
 
+function rejectTopLevelVar(node: AnyNode | null | undefined): void {
+  if (!node) return;
+  if (
+    node.type === 'FunctionDeclaration' ||
+    node.type === 'FunctionExpression' ||
+    node.type === 'ArrowFunctionExpression' ||
+    node.type === 'ClassDeclaration' ||
+    node.type === 'ClassExpression'
+  ) {
+    return;
+  }
+  if (node.type === 'VariableDeclaration' && node.kind === 'var') {
+    throw new LayerCompileError(
+      "Mutable top-level 'var' bindings are forbidden; store persistent state in api.state.",
+    );
+  }
+  for (const key of Object.keys(node)) {
+    if (key === 'loc' || key === 'start' || key === 'end' || key === 'type') continue;
+    const child = node[key];
+    if (Array.isArray(child)) {
+      for (const item of child) {
+        if (item && typeof item === 'object' && typeof (item as AnyNode).type === 'string') {
+          rejectTopLevelVar(item as AnyNode);
+        }
+      }
+    } else if (child && typeof child === 'object' && typeof (child as AnyNode).type === 'string') {
+      rejectTopLevelVar(child as AnyNode);
+    }
+  }
+}
+
+function resolveTopLevelDecl(
+  node: AnyNode | null | undefined,
+  decls: Map<string, AnyNode>,
+  seen = new Set<string>(),
+): AnyNode | null {
+  if (!node) return null;
+  if (node.type === 'Identifier') {
+    const name = node.name as string;
+    if (seen.has(name)) return null;
+    seen.add(name);
+    return resolveTopLevelDecl(decls.get(name), decls, seen);
+  }
+  return node;
+}
+
+function assertSyncHook(
+  hookName: HookName,
+  node: AnyNode | null | undefined,
+  decls: Map<string, AnyNode>,
+): void {
+  if (hookName === 'meta') return;
+  const resolved = resolveTopLevelDecl(node, decls);
+  if (
+    !resolved ||
+    (resolved.type !== 'FunctionDeclaration' &&
+      resolved.type !== 'FunctionExpression' &&
+      resolved.type !== 'ArrowFunctionExpression')
+  ) {
+    throw new LayerCompileError(
+      `Exported hook '${hookName}' must be a synchronous function or arrow expression.`,
+    );
+  }
+  if (isAsyncOrGeneratorFn(resolved)) {
+    throw new LayerCompileError(`Exported hook '${hookName}' must be synchronous and non-generator.`);
+  }
+}
+
 export function stripJsComments(source: string): string {
   const ranges: Array<{ start: number; end: number; block: boolean }> = [];
   try {
@@ -246,10 +336,9 @@ export function stripJsComments(source: string): string {
       },
     });
     while (tokens.getToken().type !== acorn.tokTypes.eof) {
-      // advance tokenizer to collect all comments
+      // no-op
     }
   } catch {
-    // Fallback: best-effort parse with onComment stops before syntax error
     return source;
   }
 
@@ -274,7 +363,6 @@ export function runPreBundleGuard(source: string): PreBundleResult {
     ast = acorn.parse(source, {
       ecmaVersion: 2022,
       sourceType: 'module',
-      locations: true,
     }) as unknown as AnyNode;
   } catch (err) {
     throw new LayerCompileError(`Syntax error: ${(err as Error).message}`);
@@ -284,7 +372,7 @@ export function runPreBundleGuard(source: string): PreBundleResult {
   const topLevelDecls = new Map<string, AnyNode>();
   const body = ast.body as AnyNode[];
 
-  // Inspect top-level statements for mutable bindings & exports
+  // Pass 1: reject top-level imports/re-exports/mutable bindings and collect all top-level declarations (hoisting)
   for (const stmt of body) {
     if (stmt.type === 'ImportDeclaration') {
       throw new LayerCompileError('Import declarations are forbidden in turn layers.');
@@ -321,47 +409,63 @@ export function runPreBundleGuard(source: string): PreBundleResult {
           }
           for (const d of decl.declarations as AnyNode[]) {
             const id = d.id as AnyNode;
-            if (id.type === 'Identifier') {
-              const name = id.name as string;
-              if (HOOK_SET.has(name)) {
-                presentExports.add(name as HookName);
-                if (name !== 'meta' && isAsyncOrGeneratorFn(d.init as AnyNode)) {
-                  throw new LayerCompileError(`Exported hook '${name}' must be synchronous and non-generator.`);
-                }
-              }
+            if (id.type === 'Identifier' && d.init) {
+              topLevelDecls.set(id.name as string, d.init as AnyNode);
             }
           }
         } else if (decl.type === 'FunctionDeclaration' && decl.id) {
           const id = decl.id as AnyNode;
-          const name = id.name as string;
-          if (HOOK_SET.has(name)) {
-            presentExports.add(name as HookName);
-            if (isAsyncOrGeneratorFn(decl)) {
-              throw new LayerCompileError(`Exported hook '${name}' must be synchronous and non-generator.`);
+          topLevelDecls.set(id.name as string, decl);
+        }
+      }
+    } else {
+      rejectTopLevelVar(stmt);
+    }
+  }
+
+  // Pass 2: validate exported hooks against the complete top-level declaration map
+  for (const stmt of body) {
+    if (stmt.type !== 'ExportNamedDeclaration') continue;
+    if (stmt.declaration) {
+      const decl = stmt.declaration as AnyNode;
+      if (decl.type === 'VariableDeclaration') {
+        for (const d of decl.declarations as AnyNode[]) {
+          const id = d.id as AnyNode;
+          if (id.type === 'Identifier') {
+            const name = id.name as string;
+            if (HOOK_SET.has(name)) {
+              presentExports.add(name as HookName);
+              assertSyncHook(name as HookName, d.init as AnyNode, topLevelDecls);
             }
           }
         }
+      } else if (decl.type === 'FunctionDeclaration' && decl.id) {
+        const id = decl.id as AnyNode;
+        const name = id.name as string;
+        if (HOOK_SET.has(name)) {
+          presentExports.add(name as HookName);
+          assertSyncHook(name as HookName, decl, topLevelDecls);
+        }
       }
-      if (stmt.specifiers) {
-        for (const spec of stmt.specifiers as AnyNode[]) {
-          const exp = spec.exported as AnyNode;
-          const loc = spec.local as AnyNode;
-          const expName = exp.type === 'Identifier' ? (exp.name as string) : null;
-          const locName = loc.type === 'Identifier' ? (loc.name as string) : null;
-          if (expName && HOOK_SET.has(expName)) {
-            presentExports.add(expName as HookName);
-            if (locName && expName !== 'meta' && isAsyncOrGeneratorFn(topLevelDecls.get(locName))) {
-              throw new LayerCompileError(
-                `Exported hook '${expName}' must be synchronous and non-generator.`,
-              );
-            }
-          }
+    }
+    if (stmt.specifiers) {
+      for (const spec of stmt.specifiers as AnyNode[]) {
+        const exp = spec.exported as AnyNode;
+        const loc = spec.local as AnyNode;
+        const expName = exp.type === 'Identifier' ? (exp.name as string) : null;
+        const locName = loc.type === 'Identifier' ? (loc.name as string) : null;
+        if (expName && HOOK_SET.has(expName)) {
+          presentExports.add(expName as HookName);
+          assertSyncHook(
+            expName as HookName,
+            locName ? topLevelDecls.get(locName) : null,
+            topLevelDecls,
+          );
         }
       }
     }
   }
 
-  // Deep pre-bundle checks
   walkAll(ast, (node) => {
     if (node.type === 'ImportExpression') {
       throw new LayerCompileError('Dynamic import() is forbidden in turn layers.');
@@ -371,6 +475,15 @@ export function runPreBundleGuard(source: string): PreBundleResult {
     }
     if (node.type === 'DebuggerStatement') {
       throw new LayerCompileError('debugger statements are forbidden in turn layers.');
+    }
+    if (node.type === 'ObjectPattern') {
+      for (const prop of node.properties as AnyNode[]) {
+        if (prop.type !== 'Property') continue;
+        const keyName = getPropertyKeyName(prop);
+        if (keyName !== null && FORBIDDEN_PROPS.has(keyName)) {
+          throw new LayerCompileError(`Destructuring key '${keyName}' is forbidden.`);
+        }
+      }
     }
     if (node.type === 'BinaryExpression' && EQUALITY_OPS.has(node.operator as string)) {
       const leftProp = getMemberPropertyName(node.left as AnyNode);
@@ -407,11 +520,23 @@ export function runPreBundleGuard(source: string): PreBundleResult {
 interface Scope {
   parent: Scope | null;
   bindings: Set<string>;
+  immutableBindings: Set<string>;
   isFunction: boolean;
 }
 
 function createScope(parent: Scope | null, isFunction: boolean): Scope {
-  return { parent, bindings: new Set<string>(), isFunction };
+  return { parent, bindings: new Set<string>(), immutableBindings: new Set<string>(), isFunction };
+}
+
+function isTopLevelImmutableBinding(scope: Scope, name: string): boolean {
+  let cur: Scope | null = scope;
+  while (cur) {
+    if (cur.bindings.has(name)) {
+      return cur.parent === null && cur.immutableBindings.has(name);
+    }
+    cur = cur.parent;
+  }
+  return false;
 }
 
 function nearestFunctionScope(scope: Scope): Scope {
@@ -465,14 +590,22 @@ function hoistDeclarations(node: AnyNode, blockScope: Scope, fnScope: Scope): vo
     case 'FunctionDeclaration': {
       const id = node.id as AnyNode | null;
       if (id && id.type === 'Identifier') {
-        blockScope.bindings.add(id.name as string);
+        const name = id.name as string;
+        blockScope.bindings.add(name);
+        if (blockScope.parent === null) {
+          blockScope.immutableBindings.add(name);
+        }
       }
       return;
     }
     case 'ClassDeclaration': {
       const id = node.id as AnyNode | null;
       if (id && id.type === 'Identifier') {
-        blockScope.bindings.add(id.name as string);
+        const name = id.name as string;
+        blockScope.bindings.add(name);
+        if (blockScope.parent === null) {
+          blockScope.immutableBindings.add(name);
+        }
       }
       return;
     }
@@ -578,12 +711,11 @@ function checkNode(node: AnyNode | null | undefined, scope: Scope, label: string
 
   switch (node.type) {
     case 'Program': {
-      const rootScope = createScope(null, true);
       for (const stmt of node.body as AnyNode[]) {
-        hoistDeclarations(stmt, rootScope, rootScope);
+        hoistDeclarations(stmt, scope, scope);
       }
       for (const stmt of node.body as AnyNode[]) {
-        checkNode(stmt, rootScope, label);
+        checkNode(stmt, scope, label);
       }
       return;
     }
@@ -679,7 +811,7 @@ function checkNode(node: AnyNode | null | undefined, scope: Scope, label: string
           checkPatternExpressions(d.id as AnyNode, loopScope, label);
         }
       } else {
-        checkNode(left, loopScope, label);
+        checkPatternRefs(left, loopScope, label, true);
       }
       checkNode(node.right as AnyNode, loopScope, label);
       checkNode(node.body as AnyNode, loopScope, label);
@@ -794,11 +926,27 @@ function checkNode(node: AnyNode | null | undefined, scope: Scope, label: string
         left.type === 'RestElement'
       ) {
         checkPatternExpressions(left, scope, label);
-        checkPatternRefs(left, scope, label);
+        checkPatternRefs(left, scope, label, true);
       } else {
+        if (left.type === 'Identifier' && isTopLevelImmutableBinding(scope, left.name as string)) {
+          throw new LayerCompileError(
+            `[${label}] Reassigning top-level binding '${left.name}' is forbidden.`,
+          );
+        }
         checkNode(left, scope, label);
       }
       checkNode(node.right as AnyNode, scope, label);
+      return;
+    }
+
+    case 'UpdateExpression': {
+      const arg = node.argument as AnyNode;
+      if (arg.type === 'Identifier' && isTopLevelImmutableBinding(scope, arg.name as string)) {
+        throw new LayerCompileError(
+          `[${label}] Mutating top-level binding '${arg.name}' is forbidden.`,
+        );
+      }
+      checkNode(arg, scope, label);
       return;
     }
 
@@ -906,11 +1054,11 @@ function checkPatternExpressions(pattern: AnyNode | null | undefined, scope: Sco
         if (prop.type === 'RestElement') {
           checkPatternExpressions(prop.argument as AnyNode, scope, label);
         } else if (prop.type === 'Property') {
+          const keyName = getPropertyKeyName(prop);
+          if (keyName !== null && FORBIDDEN_PROPS.has(keyName)) {
+            throw new LayerCompileError(`[${label}] Destructuring key '${keyName}' is forbidden.`);
+          }
           if (prop.computed) {
-            const folded = evalConstString(prop.key as AnyNode);
-            if (folded !== null && FORBIDDEN_PROPS.has(folded)) {
-              throw new LayerCompileError(`[${label}] Computed destructuring key '${folded}' is forbidden.`);
-            }
             checkNode(prop.key as AnyNode, scope, label);
           }
           checkPatternExpressions(prop.value as AnyNode, scope, label);
@@ -922,30 +1070,42 @@ function checkPatternExpressions(pattern: AnyNode | null | undefined, scope: Sco
   }
 }
 
-function checkPatternRefs(pattern: AnyNode | null | undefined, scope: Scope, label: string): void {
+function checkPatternRefs(
+  pattern: AnyNode | null | undefined,
+  scope: Scope,
+  label: string,
+  isWrite = false,
+): void {
   if (!pattern) return;
   switch (pattern.type) {
     case 'Identifier':
+      if (isWrite && isTopLevelImmutableBinding(scope, pattern.name as string)) {
+        throw new LayerCompileError(
+          `[${label}] Reassigning top-level binding '${pattern.name}' is forbidden.`,
+        );
+      }
+      checkNode(pattern, scope, label);
+      break;
     case 'MemberExpression':
       checkNode(pattern, scope, label);
       break;
     case 'AssignmentPattern':
-      checkPatternRefs(pattern.left as AnyNode, scope, label);
+      checkPatternRefs(pattern.left as AnyNode, scope, label, isWrite);
       break;
     case 'RestElement':
-      checkPatternRefs(pattern.argument as AnyNode, scope, label);
+      checkPatternRefs(pattern.argument as AnyNode, scope, label, isWrite);
       break;
     case 'ArrayPattern':
       for (const el of pattern.elements as Array<AnyNode | null>) {
-        checkPatternRefs(el, scope, label);
+        checkPatternRefs(el, scope, label, isWrite);
       }
       break;
     case 'ObjectPattern':
       for (const prop of pattern.properties as AnyNode[]) {
         if (prop.type === 'RestElement') {
-          checkPatternRefs(prop.argument as AnyNode, scope, label);
+          checkPatternRefs(prop.argument as AnyNode, scope, label, isWrite);
         } else if (prop.type === 'Property') {
-          checkPatternRefs(prop.value as AnyNode, scope, label);
+          checkPatternRefs(prop.value as AnyNode, scope, label, isWrite);
         }
       }
       break;
@@ -960,7 +1120,6 @@ export function runPostBundleGuard(esmCode: string, label: string): void {
     ast = acorn.parse(esmCode, {
       ecmaVersion: 2022,
       sourceType: 'module',
-      locations: true,
     }) as unknown as AnyNode;
   } catch (err) {
     throw new LayerCompileError(`[${label}] Post-bundle parse error: ${(err as Error).message}`);

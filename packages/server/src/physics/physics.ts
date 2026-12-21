@@ -96,7 +96,7 @@ function applyBoundsToBody(
   height: number,
   bounds: BoundsMode,
   restitution: number,
-): { hitBottom: boolean } {
+): boolean {
   let hitBottom = false;
 
   if (bounds === 'wrap') {
@@ -104,7 +104,7 @@ function applyBoundsToBody(
     else if (body.x > width + halfW) body.x -= width + halfW * 2;
     if (body.y < -halfH) body.y += height + halfH * 2;
     else if (body.y > height + halfH) body.y -= height + halfH * 2;
-    return { hitBottom };
+    return hitBottom;
   }
 
   if (bounds === 'bounce') {
@@ -124,10 +124,9 @@ function applyBoundsToBody(
       else body.vy = -Math.abs(body.vy) * restitution;
       hitBottom = true;
     }
-    return { hitBottom };
+    return hitBottom;
   }
 
-  // clamp
   if (body.x < halfW) {
     body.x = halfW;
     if (body.vx < 0) body.vx = 0;
@@ -143,7 +142,7 @@ function applyBoundsToBody(
     if (body.vy > 0) body.vy = 0;
     hitBottom = true;
   }
-  return { hitBottom };
+  return hitBottom;
 }
 
 function resolvePlayerSurface(
@@ -214,7 +213,6 @@ function resolvePlayerSurface(
     return;
   }
 
-  // bounce
   const isPlatformPad = world.arena.seedType === 'platformer' && ny < -0.5;
   const targetSpeed = isPlatformPad ? Math.max(Math.abs(vn) * 1.25, 620) : Math.max(Math.abs(vn) * 1.15, 280);
   if (vn < 0) {
@@ -387,7 +385,6 @@ export function stepBasePhysics(
           pushEvent(world, 'player_action', { playerId: p.id, action: 'primary' });
         }
       } else {
-        // toybox
         p.vx += moveX * PLATFORM_ACCEL * 0.85 * pMod.speedMult * dt;
         const coyote = p.grounded ? COYOTE_TICKS : shellState.coyoteTicks[p.id] ?? 0;
         if (jumpPressed && coyote > 0) {
@@ -412,7 +409,6 @@ export function stepBasePhysics(
       }
     }
 
-    // Apply gravity and drag (horizontal-only drag outside top-down arena)
     p.vy += effArena.gravity * dt;
     p.vx *= effArena.drag;
     if (applyVerticalDrag) {
@@ -425,7 +421,7 @@ export function stepBasePhysics(
     p.y += p.vy * dt;
 
     p.grounded = false;
-    const boundHit = applyBoundsToBody(
+    const hitBottom = applyBoundsToBody(
       p,
       effR,
       effR,
@@ -434,7 +430,7 @@ export function stepBasePhysics(
       effArena.bounds,
       0.8,
     );
-    if (boundHit.hitBottom && effArena.gravity > 0) {
+    if (hitBottom && effArena.gravity > 0) {
       p.grounded = true;
     }
 
@@ -449,7 +445,6 @@ export function stepBasePhysics(
     }
   }
 
-  // Player-player bump collisions
   for (let i = 0; i < playerList.length; i++) {
     const a = playerList[i];
     if (!a.alive) continue;
@@ -479,7 +474,6 @@ export function stepBasePhysics(
     }
   }
 
-  // Entity integration, collisions, and TTL expiration
   const surviving: Entity[] = [];
   for (const e of world.entities) {
     if (e.ttl !== null) {

@@ -182,6 +182,22 @@ describe('compileLayerSource — rejections', () => {
     ['unresolved Proxy', `export function update() { return Proxy; }`],
     ['unresolved setTimeout', `export function update() { return setTimeout(() => {}, 0); }`],
     ['re-exported forbidden global', `export { window as render };`],
+    ['destructuring constructor', `export function update(){ const { constructor: F } = () => 0; return F('return globalThis')(); }`],
+    ['param destructuring constructor', `export function update({ constructor: F }) { return F; }`],
+    ['top-level var in block', `{ var counter = 0; } export function update(){ counter++; }`],
+    ['top-level var in if', `if (1) { var c2 = 0; } export function update(){ c2++; }`],
+    ['top-level var in for', `for (var k = 0; k < 1; k++) {} export function update(){ k++; }`],
+    ['reassigning top-level function', `function store(){} export function update(){ store = (store|0)+1; }`],
+    ['export async function before decl', `export { f as update }; async function f(){}`],
+    ['aliased async arrow export', `const a = async () => {}; export const update = a;`],
+    ['ternary hook export', `export const update = 1 ? async () => {} : null;`],
+    ['optional chaining p?.name', `export function update(w) { for (const p of Object.values(w.players)) { if (p?.name === 'bob') {} } }`],
+    ['optional chaining p?.id', `export function update(w) { for (const p of Object.values(w.players)) { if (p?.id === 'p1') {} } }`],
+    ['worker postMessage in render', `export function render(){ postMessage({type:'frame',ops:[]}); }`],
+    ['worker onmessage in render', `export function render(){ return onmessage; }`],
+    ['worker addEventListener in render', `export function render(){ addEventListener('message', () => {}); }`],
+    ['worker close in render', `export function render(){ close(); }`],
+    ['worker importScripts in render', `export function render(){ importScripts('x.js'); }`],
   ];
 
   for (const [label, src] of rejectedCases) {
@@ -189,6 +205,32 @@ describe('compileLayerSource — rejections', () => {
       await expect(compileLayerSource(src)).rejects.toThrow(LayerCompileError);
     });
   }
+});
+
+describe('compileLayerSource — strict mode and sync aliases', () => {
+  it('emits strict-mode CJS serverCode so bare function this is undefined', async () => {
+    const compiled = await compileLayerSource(`
+      export function update() {
+        return (function () { return this; })();
+      }
+    `);
+    expect(compiled.serverCode.trimStart().startsWith('"use strict";')).toBe(true);
+    const mod = { exports: {} as { update?: () => unknown } };
+    const run = new Function('exports', 'module', compiled.serverCode);
+    run(mod.exports, mod);
+    expect(mod.exports.update?.()).toBeUndefined();
+  });
+
+  it('allows hoisted sync function re-exports and local var inside hooks', async () => {
+    const compiled = await compileLayerSource(`
+      export { helper as update };
+      function helper() {
+        var local = 1;
+        return local;
+      }
+    `);
+    expect(compiled.exports.hasUpdate).toBe(true);
+  });
 });
 
 describe('stripJsComments', () => {
