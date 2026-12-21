@@ -49,8 +49,22 @@ const BLOCKED_PHRASES: ReadonlyArray<{ pattern: RegExp; reason: string }> = [
   },
 ];
 
+const INVISIBLE_CHARS =
+  /[\u00AD\u034F\u061C\u115F\u1160\u17B4\u17B5\u180B-\u180E\u200B-\u200F\u202A-\u202E\u2060-\u206F\u3164\uFE00-\uFE0F\uFEFF\uFFA0]|[\u{E0000}-\u{E007F}]/gu;
+const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]/g;
+
+/** Removes invisible/format/control characters and collapses whitespace so filters and the LLM see what players see. */
+export function sanitizePromptText(prompt: string, controlReplacement = ' '): string {
+  return String(prompt ?? '')
+    .normalize('NFKC')
+    .replace(INVISIBLE_CHARS, '')
+    .replace(CONTROL_CHARS, controlReplacement)
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
 export function preScreenPrompt(prompt: string): PreScreenResult {
-  const trimmed = typeof prompt === 'string' ? prompt.trim() : '';
+  const trimmed = sanitizePromptText(prompt);
   if (trimmed.length === 0) {
     return { ok: false, reason: 'Empty prompt: even chaos needs a seed of an idea.' };
   }
@@ -60,9 +74,9 @@ export function preScreenPrompt(prompt: string): PreScreenResult {
       reason: `Too long: keep it under ${CAPS.MAX_PROMPT_CHARS} characters. Haiku energy.`,
     };
   }
-  const normalized = trimmed.replace(/\s+/g, ' ');
+  const joined = sanitizePromptText(prompt, '');
   for (const { pattern, reason } of BLOCKED_PHRASES) {
-    if (pattern.test(normalized)) return { ok: false, reason };
+    if (pattern.test(trimmed) || pattern.test(joined)) return { ok: false, reason };
   }
   return { ok: true, sanitized: trimmed };
 }

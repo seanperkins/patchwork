@@ -1,3 +1,4 @@
+import { sanitizePromptText } from './fairnessGuard.js';
 import type { GenerationContext, GenerationOutcome, LayerGenerator } from './types.js';
 
 export interface MockLayerDef {
@@ -24,6 +25,7 @@ function warning(t) {
   return t >= FIRST - 2 && u < 2;
 }
 export function setup(world, api) {
+  api.state.tag = world.tick + "-" + Math.floor(api.random() * 1e9);
   api.state.t = 0;
   api.state.px = 0;
   api.state.warn = false;
@@ -41,10 +43,10 @@ export function update(world, dt, inputs, api) {
   const px = Math.round((level(s.t) * MAX_RISE * world.arena.height) / STEP) * STEP;
   if (px !== (s.px || 0)) {
     for (const f of world.surfaces) {
-      if (f.data && f.data.lava) api.removeSurface(f.id);
+      if (f.data && f.data.tag === s.tag) api.removeSurface(f.id);
     }
     if (px > 0) {
-      api.addSurface({ x: 0, y: world.arena.height - px, w: world.arena.width, h: px, kind: "hazard", color: "#ff4500", data: { lava: 1 } });
+      api.addSurface({ x: 0, y: world.arena.height - px, w: world.arena.width, h: px, kind: "hazard", color: "#ff4500", data: { lava: 1, tag: s.tag } });
     }
     if ((s.px || 0) === 0 && px > 0) {
       api.sfx("explosion");
@@ -57,7 +59,7 @@ export function update(world, dt, inputs, api) {
 }
 export function cleanup(world, api) {
   for (const f of world.surfaces) {
-    if (f.data && f.data.lava) api.removeSurface(f.id);
+    if (f.data && f.data.tag === api.state.tag) api.removeSurface(f.id);
   }
   api.clearHud("lava");
 }
@@ -106,10 +108,11 @@ function laneY(world, i) {
   return world.arena.height * LANES[i];
 }
 export function setup(world, api) {
+  api.state.tag = world.tick + "-" + Math.floor(api.random() * 1e9);
   api.state.prev = {};
   api.state.cd = [0, 0, 0];
   for (let i = 0; i < LANES.length; i++) {
-    api.spawn({ kind: "shark", x: 220 + i * 300, y: laneY(world, i), vx: (i % 2 === 0 ? 1 : -1) * 130, w: 72, h: 26, color: "#2bd9ff", solid: false, data: { lane: i } });
+    api.spawn({ kind: "shark", x: 220 + i * 300, y: laneY(world, i), vx: (i % 2 === 0 ? 1 : -1) * 130, w: 72, h: 26, color: "#2bd9ff", solid: false, data: { lane: i, tag: api.state.tag } });
   }
   api.banner("Laser Sharks are loose. Mind the lanes!", "#2bd9ff");
 }
@@ -117,7 +120,7 @@ export function update(world, dt, inputs, api) {
   const s = api.state;
   for (let i = 0; i < LANES.length; i++) s.cd[i] = Math.max(0, s.cd[i] - dt);
   for (const e of world.entities) {
-    if (e.kind !== "shark") continue;
+    if (e.kind !== "shark" || e.data.tag !== s.tag) continue;
     if (e.x < 80) e.vx = Math.abs(e.vx);
     if (e.x > world.arena.width - 80) e.vx = -Math.abs(e.vx);
   }
@@ -131,7 +134,7 @@ export function update(world, dt, inputs, api) {
       const ly = laneY(world, i);
       if ((was - ly) * (p.y - ly) < 0 && s.cd[i] <= 0) {
         s.cd[i] = COOLDOWN;
-        api.spawn({ kind: "beam", x: world.arena.width / 2, y: ly, w: world.arena.width, h: 10, color: "#ff2bd6", ttl: 0.25, solid: false, data: { lane: i } });
+        api.spawn({ kind: "beam", x: world.arena.width / 2, y: ly, w: world.arena.width, h: 10, color: "#ff2bd6", ttl: 0.25, solid: false, data: { lane: i, tag: api.state.tag } });
         api.sfx("laser");
         api.shake(5, 150);
         api.particles(p.x, p.y, { color: "#ff2bd6", count: 14, speed: 260, spread: 6.28, size: 4, life: 0.5 });
@@ -388,12 +391,13 @@ const START_RAD = 430;
 export function setup(world, api) {
   const cx = world.arena.width / 2;
   const cy = world.arena.height / 2;
+  api.state.tag = world.tick + "-" + Math.floor(api.random() * 1e9);
   api.state.t = 0;
   api.spawn({ kind: "blackhole", x: cx, y: cy, r: 28, color: "#1a0033", solid: false, data: {} });
   for (let i = 0; i < DEBRIS; i++) {
     const a = (i / DEBRIS) * Math.PI * 2;
     const rad = 120 + (i * 37) % 300;
-    api.spawn({ kind: "debris", x: cx + Math.cos(a) * rad, y: cy + Math.sin(a) * rad, r: 6, color: "#c77dff", solid: false, data: { a: a, rad: rad } });
+    api.spawn({ kind: "debris", x: cx + Math.cos(a) * rad, y: cy + Math.sin(a) * rad, r: 6, color: "#c77dff", solid: false, data: { a: a, rad: rad, tag: api.state.tag } });
   }
   api.banner("A BLACK HOLE OPENS AT THE CENTER", "#c77dff");
   api.sfx("alarm");
@@ -405,7 +409,7 @@ export function update(world, dt, inputs, api) {
   const cy = world.arena.height / 2;
   const pulse = 0.65 + 0.35 * Math.sin(s.t * 1.8);
   for (const e of world.entities) {
-    if (e.kind !== "debris") continue;
+    if (e.kind !== "debris" || e.data.tag !== s.tag) continue;
     let rad = e.data.rad - (40 + 60 * pulse) * dt;
     let a = e.data.a + ((2.4 * 260) / Math.max(40, rad)) * dt;
     if (rad < 34) {
@@ -480,16 +484,17 @@ const SCORE_EVERY = 1;
 const SCORE_AMOUNT = 2;
 const STEAL_COOLDOWN = 1.2;
 export function setup(world, api) {
+  api.state.tag = world.tick + "-" + Math.floor(api.random() * 1e9);
   api.state.holder = "";
   api.state.hold = 0;
   api.state.cool = 0;
-  api.spawn({ kind: "crown", x: world.arena.width / 2, y: world.arena.height / 2 - 80, r: 16, color: "#ffd700", solid: false, data: {} });
+  api.spawn({ kind: "crown", x: world.arena.width / 2, y: world.arena.height / 2 - 80, r: 16, color: "#ffd700", solid: false, data: { tag: api.state.tag } });
   api.banner("A golden crown appears! Grab it!", "#ffd700");
   api.sfx("chime");
 }
 export function update(world, dt, inputs, api) {
   const s = api.state;
-  const crown = world.entities.find((e) => e.kind === "crown");
+  const crown = world.entities.find((e) => e.kind === "crown" && e.data.tag === s.tag);
   if (!crown) return;
   s.cool = Math.max(0, (s.cool || 0) - dt);
   let holder = s.holder ? world.players[s.holder] : undefined;
@@ -593,9 +598,10 @@ const RESPAWN = 3;
 function spawnOrb(world, api) {
   const x = 120 + api.random() * (world.arena.width - 240);
   const y = 120 + api.random() * (world.arena.height - 240);
-  api.spawn({ kind: "boost_orb", x: x, y: y, r: 14, color: "#00e5ff", solid: false, data: { by: y, ph: api.random() * 6 } });
+  api.spawn({ kind: "boost_orb", x: x, y: y, r: 14, color: "#00e5ff", solid: false, data: { by: y, ph: api.random() * 6, tag: api.state.tag } });
 }
 export function setup(world, api) {
+  api.state.tag = world.tick + "-" + Math.floor(api.random() * 1e9);
   api.state.t = 0;
   api.state.timers = [];
   api.setArenaMod({ gravity: world.arena.gravity * 0.25, drag: Math.max(world.arena.drag, Math.min(0.985, world.arena.drag + 0.08)), bounds: "bounce" });
@@ -618,7 +624,7 @@ export function update(world, dt, inputs, api) {
   }
   s.timers = pending;
   for (const e of world.entities) {
-    if (e.kind !== "boost_orb") continue;
+    if (e.kind !== "boost_orb" || e.data.tag !== s.tag) continue;
     e.y = e.data.by + Math.sin(s.t * 2 + e.data.ph) * 10;
     e.vx = 0;
     e.vy = 0;
@@ -677,6 +683,7 @@ const MAX_MINES = 3;
 const COOLDOWN = 0.5;
 const RAINBOW = ["#ff3b3b", "#ff9f1c", "#ffe14d", "#3be86b", "#3bb8ff", "#a14dff"];
 export function setup(world, api) {
+  api.state.tag = world.tick + "-" + Math.floor(api.random() * 1e9);
   api.state.t = 0;
   api.state.prev = {};
   api.state.cd = {};
@@ -686,7 +693,7 @@ export function update(world, dt, inputs, api) {
   const s = api.state;
   s.t = (s.t || 0) + dt;
   let bursts = 0;
-  const mines = world.entities.filter((e) => e.kind === "rainbow_mine");
+  const mines = world.entities.filter((e) => e.kind === "rainbow_mine" && e.data.tag === s.tag);
   for (const p of Object.values(world.players)) {
     s.cd[p.id] = Math.max(0, (s.cd[p.id] || 0) - dt);
     const inp = inputs[p.id];
@@ -697,7 +704,7 @@ export function update(world, dt, inputs, api) {
     const owned = mines.filter((m) => m.ownerId === p.id).length;
     if (act && !was && s.cd[p.id] <= 0 && owned < MAX_MINES) {
       s.cd[p.id] = COOLDOWN;
-      api.spawn({ kind: "rainbow_mine", x: p.x, y: p.y, r: 12, color: RAINBOW[0], solid: false, ownerId: p.id, data: { fuse: FUSE } });
+      api.spawn({ kind: "rainbow_mine", x: p.x, y: p.y, r: 12, color: RAINBOW[0], solid: false, ownerId: p.id, data: { fuse: FUSE, tag: s.tag } });
       api.sfx("drop");
     }
     if (Math.hypot(p.vx, p.vy) > 120 && bursts < 4) {
@@ -764,10 +771,11 @@ function spawnPill(world, api, grow) {
     r: 13,
     color: grow ? "#ff7b00" : "#3bb8ff",
     solid: false,
-    data: { grow: grow ? 1 : 0 }
+    data: { grow: grow ? 1 : 0, tag: api.state.tag }
   });
 }
 export function setup(world, api) {
+  api.state.tag = world.tick + "-" + Math.floor(api.random() * 1e9);
   api.state.size = {};
   api.state.left = {};
   api.state.bump = {};
@@ -796,7 +804,7 @@ export function update(world, dt, inputs, api) {
     }
     if (!p.alive) continue;
     for (const e of world.entities) {
-      if (e.kind !== "size_pill" || taken[e.id] || Math.hypot(p.x - e.x, p.y - e.y) >= p.r + e.r) continue;
+      if (e.kind !== "size_pill" || e.data.tag !== s.tag || taken[e.id] || Math.hypot(p.x - e.x, p.y - e.y) >= p.r + e.r) continue;
       taken[e.id] = true;
       const grow = e.data.grow === 1;
       s.size[p.id] = grow ? "giant" : "tiny";
@@ -866,14 +874,14 @@ export class MockGenerator implements LayerGenerator {
 
   async generate(ctx: GenerationContext, signal: AbortSignal): Promise<GenerationOutcome> {
     signal.throwIfAborted();
-    if (INSTANT_WIN.test(ctx.prompt)) {
+    if (INSTANT_WIN.test(sanitizePromptText(ctx.prompt)) || INSTANT_WIN.test(sanitizePromptText(ctx.prompt, ''))) {
       return {
         status: 'rejected',
         reason: 'Instant wins are banned: fun needs a fighting chance for everyone.',
       };
     }
     const layer = MOCK_LAYERS[this.pick(ctx)];
-    if (BROKEN_SYNTAX.test(ctx.prompt)) {
+    if (BROKEN_SYNTAX.test(sanitizePromptText(ctx.prompt))) {
       return { status: 'ok', source: `${layer.source}\nexport function broken( {\n` };
     }
     return { status: 'ok', source: layer.source };
@@ -892,7 +900,7 @@ export class MockGenerator implements LayerGenerator {
   }
 
   private pick(ctx: GenerationContext): number {
-    const prompt = ctx.prompt.toLowerCase();
+    const prompt = sanitizePromptText(ctx.prompt).toLowerCase();
     const active = new Set(ctx.activeLayers.map((l) => l.title));
     const count = MOCK_LAYERS.length;
     const matched = MOCK_LAYERS.map((l, i) => (l.keywords.test(prompt) ? i : -1)).filter((i) => i >= 0);
