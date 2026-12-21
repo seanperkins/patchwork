@@ -581,6 +581,53 @@ describe('QuickJsSandbox & worldReconciler', () => {
     expect(elapsed).toBeLessThan(300);
   });
 
+  it('enforces 32 MB aggregate room memory cap across multiple isolates and evicts the largest holder, not innocent layers', async () => {
+    const sb = await makeSandbox();
+    const { world } = createSeedWorld('arena', [
+      { id: 'p1', name: 'Alice', color: '#f00' },
+    ]);
+
+    const makeHolder = (mb: number) =>
+      compileLayerSource(`
+        const buf = [];
+        export function update() {
+          if (buf.length < ${mb}) {
+            buf.push('a'.repeat(1024 * 1024) + String(buf.length));
+          }
+        }
+      `);
+
+    const [h1, h2, h3, tiny] = await Promise.all([
+      makeHolder(14),
+      makeHolder(14),
+      makeHolder(14),
+      compileLayerSource(`
+        export function update(world, dt, inputs, api) {
+          api.state.ok = (api.state.ok || 0) + 1;
+        }
+      `),
+    ]);
+
+    sb.loadLayer('h1', h1.serverCode);
+    sb.loadLayer('h2', h2.serverCode);
+    sb.loadLayer('h3', h3.serverCode);
+    sb.loadLayer('tiny', tiny.serverCode);
+    sb.setWorldSnapshot(world);
+
+    const evicted: string[] = [];
+    for (let tick = 0; tick < 16; tick++) {
+      for (const id of ['h1', 'h2', 'h3', 'tiny']) {
+        const res = sb.runHook(id, 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 200 });
+        if (res.oomEvictedLayerId) evicted.push(res.oomEvictedLayerId);
+      }
+    }
+
+    expect(evicted.length).toBeGreaterThanOrEqual(1);
+    expect(evicted.every((id) => id === 'h1' || id === 'h2' || id === 'h3')).toBe(true);
+    expect(sb.hasHook('tiny', 'update')).toBe(true);
+    expect(sb.getAggregateMemoryBytes()).toBeLessThanOrEqual(32 * 1024 * 1024);
+  });
+
   it('purgeLayerFromWorld removes entities, surfaces, hud, state, and mods by layerId', async () => {
     const sb = await makeSandbox();
     const { world, shellState } = createSeedWorld('arena', [

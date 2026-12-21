@@ -550,6 +550,7 @@ interface LayerIsolate {
   hooks: Set<ServerHookName>;
   syncedWorldVersion: number;
   syncedRngGeneration: number;
+  lastMemoryBytes: number;
 }
 
 function formatErrorHandle(
@@ -579,16 +580,21 @@ function formatErrorHandle(
   }
 }
 
-function checkMemoryUsageExceeded(runtime: QuickJSRuntime): boolean {
+function getRuntimeMemoryBytes(runtime: QuickJSRuntime): number {
   const dump = runtime.dumpMemoryUsage();
   const match = /memory used\s+\d+\s+(\d+)/.exec(dump);
-  return match !== null && Number(match[1]) > MEMORY_LIMIT_BYTES;
+  return match !== null ? Number(match[1]) : 0;
+}
+
+function checkMemoryUsageExceeded(runtime: QuickJSRuntime, limitBytes = MEMORY_LIMIT_BYTES): boolean {
+  return getRuntimeMemoryBytes(runtime) > limitBytes;
 }
 
 function withRuntimeInterrupt<T>(
   runtime: QuickJSRuntime,
   timeoutMs: number,
   fn: () => T,
+  memoryLimitBytes = MEMORY_LIMIT_BYTES,
 ): { result: T; interrupted: boolean; memoryLimitExceeded: boolean } {
   const deadline = Date.now() + Math.max(1, timeoutMs);
   let ticks = 0;
@@ -600,7 +606,7 @@ function withRuntimeInterrupt<T>(
       return true;
     }
     ticks += 1;
-    if (ticks % 2 === 1 && checkMemoryUsageExceeded(runtime)) {
+    if (ticks % 2 === 1 && checkMemoryUsageExceeded(runtime, memoryLimitBytes)) {
       memoryLimitExceeded = true;
       return true;
     }
@@ -637,6 +643,34 @@ export class QuickJsSandbox {
   static async create(): Promise<QuickJsSandbox> {
     const qjs = await getQuickJS();
     return new QuickJsSandbox(qjs);
+  }
+
+  getAggregateMemoryBytes(): number {
+    let total = 0;
+    for (const iso of this.isolates.values()) {
+      total += iso.lastMemoryBytes;
+    }
+    return total;
+  }
+
+  private getOtherIsolatesMemoryBytes(excludeLayerId: string): number {
+    let total = 0;
+    for (const [id, iso] of this.isolates.entries()) {
+      if (id !== excludeLayerId) total += iso.lastMemoryBytes;
+    }
+    return total;
+  }
+
+  private findLargestIsolateId(): string | null {
+    let largestId: string | null = null;
+    let largestBytes = -1;
+    for (const [id, iso] of this.isolates.entries()) {
+      if (iso.lastMemoryBytes > largestBytes) {
+        largestBytes = iso.lastMemoryBytes;
+        largestId = id;
+      }
+    }
+    return largestId;
   }
 
   private createLayerIsolate(): LayerIsolate {
@@ -679,6 +713,7 @@ export class QuickJsSandbox {
         hooks: new Set<ServerHookName>(),
         syncedWorldVersion: -1,
         syncedRngGeneration: -1,
+        lastMemoryBytes: getRuntimeMemoryBytes(runtime),
       };
     } catch (err) {
       setWorldFn?.dispose();
@@ -697,6 +732,10 @@ export class QuickJsSandbox {
     const iso = this.createLayerIsolate();
     let exportsHandle: QuickJSHandle | undefined;
     try {
+      const otherBytes = this.getOtherIsolatesMemoryBytes(layerId);
+      const remainingBytes = Math.max(0, MEMORY_LIMIT_BYTES - otherBytes);
+      iso.runtime.setMemoryLimit(Math.max(1024 * 1024, remainingBytes));
+
       const wrapped = `(function() {
         const exports = {};
         const module = { exports };
@@ -708,6 +747,7 @@ export class QuickJsSandbox {
         iso.runtime,
         timeoutMs,
         () => iso.vm.evalCode(wrapped, `layer:${layerId}.cjs`),
+        remainingBytes,
       );
 
       if (evalRes.error) {
@@ -721,8 +761,11 @@ export class QuickJsSandbox {
       }
 
       exportsHandle = evalRes.value;
-      const { result: regRes } = withRuntimeInterrupt(iso.runtime, timeoutMs, () =>
-        iso.vm.callFunction(iso.registerLayerFn, iso.vm.undefined, exportsHandle!),
+      const { result: regRes } = withRuntimeInterrupt(
+        iso.runtime,
+        timeoutMs,
+        () => iso.vm.callFunction(iso.registerLayerFn, iso.vm.undefined, exportsHandle!),
+        remainingBytes,
       );
       exportsHandle.dispose();
       exportsHandle = undefined;
@@ -736,8 +779,9 @@ export class QuickJsSandbox {
       const presentJson = iso.vm.getString(regRes.value);
       regRes.value.dispose();
 
-      if (checkMemoryUsageExceeded(iso.runtime)) {
-        throw new Error('InternalError: out of memory (exceeded 32 MB memory limit)');
+      iso.lastMemoryBytes = getRuntimeMemoryBytes(iso.runtime);
+      if (otherBytes + iso.lastMemoryBytes > MEMORY_LIMIT_BYTES) {
+        throw new Error('InternalError: out of memory (exceeded 32 MB aggregate room memory limit)');
       }
 
       iso.hooks = new Set(JSON.parse(presentJson) as ServerHookName[]);
@@ -854,6 +898,10 @@ export class QuickJsSandbox {
     };
 
     try {
+      const otherBytes = this.getOtherIsolatesMemoryBytes(layerId);
+      const remainingBytes = Math.max(0, MEMORY_LIMIT_BYTES - otherBytes);
+      iso.runtime.setMemoryLimit(Math.max(1024 * 1024, remainingBytes));
+
       this.syncWorldIntoIsolate(iso, args.timeoutMs);
 
       idHandle = iso.vm.newString(layerId);
@@ -875,6 +923,7 @@ export class QuickJsSandbox {
             dtHandle!,
             inputsHandle ?? iso.vm.undefined,
           ),
+        remainingBytes,
       );
 
       const durationMs = performance.now() - t0;
@@ -882,12 +931,26 @@ export class QuickJsSandbox {
       if (res.error) {
         const rawMsg = formatErrorHandle(iso.runtime, iso.vm, res.error);
         res.error.dispose();
-        const msg = memoryLimitExceeded
+        const isOom = memoryLimitExceeded || /out of memory/i.test(rawMsg);
+        const msg = isOom
           ? 'InternalError: out of memory (exceeded 32 MB memory limit)'
           : rawMsg;
+        iso.lastMemoryBytes = getRuntimeMemoryBytes(iso.runtime);
         disposeLocals();
-        if (memoryLimitExceeded || /out of memory/i.test(msg)) {
-          this.unloadLayer(layerId);
+        if (isOom) {
+          const largestId = this.findLargestIsolateId();
+          const culpritId =
+            remainingBytes < 4 * 1024 * 1024 && largestId && largestId !== layerId
+              ? largestId
+              : layerId;
+          this.unloadLayer(culpritId);
+          return {
+            ok: false,
+            durationMs,
+            error: msg,
+            oomEvictedLayerId: culpritId,
+            commands: [],
+          };
         }
         return { ok: false, durationMs, error: msg, commands: [] };
       }
@@ -896,14 +959,21 @@ export class QuickJsSandbox {
       res.value.dispose();
       disposeLocals();
 
-      if (checkMemoryUsageExceeded(iso.runtime)) {
-        this.unloadLayer(layerId);
-        return {
-          ok: false,
-          durationMs,
-          error: 'InternalError: out of memory (exceeded 32 MB memory limit)',
-          commands: [],
-        };
+      iso.lastMemoryBytes = getRuntimeMemoryBytes(iso.runtime);
+      let oomEvictedLayerId: string | undefined;
+      if (otherBytes + iso.lastMemoryBytes > MEMORY_LIMIT_BYTES) {
+        const largestId = this.findLargestIsolateId() ?? layerId;
+        this.unloadLayer(largestId);
+        if (largestId === layerId) {
+          return {
+            ok: false,
+            durationMs,
+            error: 'InternalError: out of memory (exceeded 32 MB aggregate room memory limit)',
+            oomEvictedLayerId: layerId,
+            commands: [],
+          };
+        }
+        oomEvictedLayerId = largestId;
       }
 
       const parsed = JSON.parse(outJson) as RawHookPayload;
@@ -912,6 +982,7 @@ export class QuickJsSandbox {
         skipped: parsed.skipped,
         nonFinite: parsed.nonFinite,
         error: parsed.error,
+        oomEvictedLayerId,
         durationMs,
         state: parsed.state,
         stateChanged: parsed.stateChanged,

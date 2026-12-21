@@ -676,4 +676,52 @@ describe('SimHost & SimWorker', () => {
     const tickAtRecovery = snap.world.tick;
     await waitFor(() => host.getSnapshot().world.tick > tickAtRecovery + 2, 2000);
   });
+
+  it('enforces aggregate 32 MB room memory cap across multiple sub-cap hoarders without quarantining innocent victim', async () => {
+    const host = track(new SimHost());
+    const quarantined: SimQuarantineEvent[] = [];
+    const recovered: SimRecoveredEvent[] = [];
+    host.onLayerQuarantined((e) => quarantined.push(e));
+    host.onRecovered((e) => recovered.push(e));
+
+    await host.start('arena', defaultPlayers);
+
+    const subCapHoarder = await compileLayerSource(`
+      const chunks = [];
+      export function update(world) {
+        if (world.tick % 2 === 0 && chunks.length < 7) {
+          chunks.push('m'.repeat(2 * 1024 * 1024) + String(world.tick));
+        }
+      }
+    `);
+    const victim = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.state.ticks = (api.state.ticks || 0) + 1;
+      }
+    `);
+
+    const staged = await host.stageBatch({
+      batchId: 'b-agg-mem',
+      layers: [
+        { layerId: 'agg-h1', version: 1, serverCode: subCapHoarder.serverCode },
+        { layerId: 'agg-h2', version: 1, serverCode: subCapHoarder.serverCode },
+        { layerId: 'agg-h3', version: 1, serverCode: subCapHoarder.serverCode },
+        { layerId: 'agg-victim', version: 1, serverCode: victim.serverCode },
+      ],
+    });
+    expect(staged.ok).toBe(true);
+
+    await waitFor(() => quarantined.length >= 1, 5000);
+    expect(recovered).toHaveLength(0);
+    expect(quarantined.every((q) => q.layerId.startsWith('agg-h'))).toBe(true);
+    expect(quarantined[0].reason).toMatch(/out of memory/i);
+
+    const snap = host.getSnapshot();
+    expect(snap.layers.find((l) => l.layerId === 'agg-victim')?.status).toBe('active');
+    const vTicks = Number(snap.world.state['agg-victim']?.ticks ?? 0);
+    await waitFor(
+      () => Number(host.getSnapshot().world.state['agg-victim']?.ticks ?? 0) > vTicks + 2,
+      2000,
+    );
+  });
 });

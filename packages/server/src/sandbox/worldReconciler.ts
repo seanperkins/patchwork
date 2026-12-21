@@ -67,6 +67,7 @@ export interface HookExecResult {
   durationMs: number;
   error?: string;
   nonFinite?: boolean;
+  oomEvictedLayerId?: string;
   state?: Record<string, unknown>;
   stateChanged?: boolean;
   playerDeltas?: Record<string, PlayerDelta>;

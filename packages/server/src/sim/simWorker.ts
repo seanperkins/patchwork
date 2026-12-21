@@ -258,7 +258,16 @@ async function main(): Promise<void> {
         layerMs.set(layer.layerId, (layerMs.get(layer.layerId) ?? 0) + elapsed);
         totalStackMs += elapsed;
 
-        if (!rec.ok) {
+        if (res.oomEvictedLayerId && res.oomEvictedLayerId !== layer.layerId) {
+          const evictedIdx = layers.findIndex((l) => l.layerId === res.oomEvictedLayerId);
+          if (evictedIdx >= 0) {
+            quarantineLayer(
+              evictedIdx,
+              'InternalError: out of memory (exceeded 32 MB aggregate room memory limit)',
+            );
+          }
+        }
+        if (!rec.ok && (!res.oomEvictedLayerId || res.oomEvictedLayerId === layer.layerId)) {
           quarantineLayer(i, rec.error ?? 'beforeMove hook failed');
         }
       }
@@ -313,7 +322,16 @@ async function main(): Promise<void> {
         layerMs.set(layer.layerId, (layerMs.get(layer.layerId) ?? 0) + elapsed);
         totalStackMs += elapsed;
 
-        if (!rec.ok) {
+        if (res.oomEvictedLayerId && res.oomEvictedLayerId !== layer.layerId) {
+          const evictedIdx = layers.findIndex((l) => l.layerId === res.oomEvictedLayerId);
+          if (evictedIdx >= 0) {
+            quarantineLayer(
+              evictedIdx,
+              'InternalError: out of memory (exceeded 32 MB aggregate room memory limit)',
+            );
+          }
+        }
+        if (!rec.ok && (!res.oomEvictedLayerId || res.oomEvictedLayerId === layer.layerId)) {
           quarantineLayer(i, rec.error ?? 'update hook failed');
         }
       }
