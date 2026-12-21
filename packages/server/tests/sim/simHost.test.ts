@@ -410,4 +410,69 @@ describe('SimHost & SimWorker', () => {
     expect(afterImport.layers.map((l) => l.layerId)).toEqual(['imported-1']);
     expect(afterImport.world.entities.some((e) => e.kind === 'marker-a')).toBe(true);
   });
+
+  it('quarantines an OOM-bomb layer in-worker without crashing SimWorker, rejects duplicate layerId cleanly, and emits zero unhandled rejections on terminate during recovery', async () => {
+    const host = track(new SimHost());
+    const quarantined: SimQuarantineEvent[] = [];
+    const recovered: SimRecoveredEvent[] = [];
+    host.onLayerQuarantined((e) => quarantined.push(e));
+    host.onRecovered((e) => recovered.push(e));
+
+    await host.start('arena', defaultPlayers);
+
+    const healthy = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.state.ticks = (api.state.ticks || 0) + 1;
+      }
+    `);
+    const oomBomb = await compileLayerSource(`
+      export function update() {
+        let s = 'x';
+        for (let i = 0; i < 40; i++) s = s + s;
+      }
+    `);
+
+    const stageRes = await host.stageBatch({
+      batchId: 'b-oom',
+      layers: [
+        { layerId: 'healthy-1', version: 1, serverCode: healthy.serverCode },
+        { layerId: 'oom-1', version: 1, serverCode: oomBomb.serverCode },
+      ],
+    });
+    expect(stageRes.ok).toBe(true);
+
+    await waitFor(() => quarantined.some((q) => q.layerId === 'oom-1'), 2000);
+    expect(recovered).toHaveLength(0);
+    const snap = host.getSnapshot();
+    expect(snap.layers.find((l) => l.layerId === 'oom-1')?.status).toBe('quarantined');
+    expect(snap.layers.find((l) => l.layerId === 'healthy-1')?.status).toBe('active');
+
+    // Duplicate layerId in stageBatch fails without unloading committed healthy-1
+    const dupRes = await host.stageBatch({
+      batchId: 'b-dup',
+      layers: [{ layerId: 'healthy-1', version: 2, serverCode: healthy.serverCode }],
+    });
+    expect(dupRes.ok).toBe(false);
+    const ticksBefore = Number(host.getSnapshot().world.state['healthy-1']?.ticks ?? 0);
+    await waitFor(
+      () => Number(host.getSnapshot().world.state['healthy-1']?.ticks ?? 0) > ticksBefore + 2,
+      2000,
+    );
+
+    // Terminating during an active recovery boot must not produce unhandledRejection
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      host._terminateWorkerUnexpectedly();
+      await sleep(15);
+      await host.terminate();
+      await sleep(60);
+      expect(unhandled).toHaveLength(0);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
 });

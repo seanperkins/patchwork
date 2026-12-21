@@ -386,4 +386,41 @@ describe('PreFlightPool', () => {
     expect(r2.results[0].ok).toBe(true);
     expect(r3.results[0].ok).toBe(true);
   });
+
+  it('isolates string-doubling OOM bombs in update and render without rejecting the rest of the batch', async () => {
+    const { world, shellState } = makeBase();
+    const good = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.state.ok = (api.state.ok || 0) + 1;
+      }
+    `);
+    const oomUpdate = await compileLayerSource(`
+      export function update() {
+        let s = 'x';
+        for (let i = 0; i < 40; i++) s = s + s;
+      }
+    `);
+    const oomRender = await compileLayerSource(`
+      export function render() {
+        let s = 'x';
+        for (let i = 0; i < 40; i++) s = s + s;
+      }
+    `);
+
+    const out = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [],
+      candidates: [
+        { layerId: 'good-1', compiled: good },
+        { layerId: 'oom-upd', compiled: oomUpdate },
+        { layerId: 'oom-ren', compiled: oomRender },
+        { layerId: 'good-2', compiled: good },
+      ],
+    });
+
+    expect(out.results.map((r) => r.ok)).toEqual([true, false, false, true]);
+    expect(out.results[1].error).toMatch(/out of memory/i);
+    expect(out.results[2].error).toMatch(/out of memory/i);
+  });
 });

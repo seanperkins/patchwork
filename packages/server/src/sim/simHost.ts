@@ -244,12 +244,12 @@ export class SimHost {
 
     w.on('error', () => {
       if (this.terminated || this.intentionalExits.has(w) || this.worker !== w) return;
-      void this.recoverFromFault('SimWorker error');
+      this.recoverFromFault('SimWorker error').catch(() => undefined);
     });
 
     w.on('exit', () => {
       if (this.terminated || this.intentionalExits.has(w) || this.worker !== w) return;
-      void this.recoverFromFault('SimWorker exited unexpectedly');
+      this.recoverFromFault('SimWorker exited unexpectedly').catch(() => undefined);
     });
 
     const reqId = this.nextReqId++;
@@ -283,7 +283,15 @@ export class SimHost {
     };
     w.postMessage(initMsg);
 
-    const ready = await initPromise;
+    let ready: WorkerToHostMessage;
+    try {
+      ready = await initPromise;
+    } catch (err) {
+      this.intentionalExits.add(w);
+      if (this.worker === w) this.worker = null;
+      await w.terminate().catch(() => undefined);
+      throw err;
+    }
     if (ready.type === 'sim:ready') {
       this.lastWorld = ready.world;
       this.lastShellState = ready.shellState;
@@ -313,7 +321,9 @@ export class SimHost {
       }
 
       if (now - this.lastProgressMs > this.stallTimeoutMs) {
-        void this.recoverFromFault(`SimWorker heartbeat stalled > ${this.stallTimeoutMs}ms`);
+        this.recoverFromFault(`SimWorker heartbeat stalled > ${this.stallTimeoutMs}ms`).catch(
+          () => undefined,
+        );
       }
     }, this.watchdogPollMs);
   }
@@ -349,11 +359,23 @@ export class SimHost {
       ) {
         const batchReqId = this.activeStageBatchReqId;
         this.activeStageBatchReqId = null;
-        await this.bootWorker();
+        const batchRpc = batchReqId !== null ? this.pendingRpcs.get(batchReqId) : undefined;
+        if (batchReqId !== null) this.pendingRpcs.delete(batchReqId);
+
+        for (const [id, rpc] of this.pendingRpcs.entries()) {
+          this.pendingRpcs.delete(id);
+          rpc.reject(new Error(`SimWorker restarted after stalled staged setup: ${reason}`));
+        }
+
+        if (!this.terminated) {
+          try {
+            await this.bootWorker();
+          } catch {
+            // Fall through to fail the staged batch cleanly
+          }
+        }
         if (batchReqId !== null) {
-          const rpc = this.pendingRpcs.get(batchReqId);
-          this.pendingRpcs.delete(batchReqId);
-          rpc?.resolve({
+          batchRpc?.resolve({
             type: 'sim:batch_failed',
             reqId: batchReqId,
             error: `Staged batch setup stalled (${reason})`,
@@ -419,7 +441,13 @@ export class SimHost {
         recoveryMsg = `SimWorker recovered from checkpoint (${reason}).`;
       }
 
-      await this.bootWorker();
+      if (this.terminated) return;
+      try {
+        await this.bootWorker();
+      } catch {
+        return;
+      }
+      if (this.terminated) return;
 
       if (this.lastWorld && this.lastShellState) {
         if (quarantinedLayerId) {

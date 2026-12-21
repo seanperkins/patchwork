@@ -599,11 +599,30 @@ export class QuickJsSandbox {
     }
   }
 
-  private withInterrupt<T>(timeoutMs: number, fn: () => T): T {
+  private checkMemoryUsageExceeded(): boolean {
+    const dump = this.runtime.dumpMemoryUsage();
+    const match = /memory used\s+\d+\s+(\d+)/.exec(dump);
+    return match !== null && Number(match[1]) > MEMORY_LIMIT_BYTES;
+  }
+
+  private withInterrupt<T>(
+    timeoutMs: number,
+    fn: () => T,
+  ): { result: T; memoryLimitExceeded: boolean } {
     const deadline = Date.now() + Math.max(1, timeoutMs);
-    this.runtime.setInterruptHandler(() => Date.now() > deadline);
+    let ticks = 0;
+    let memoryLimitExceeded = false;
+    this.runtime.setInterruptHandler(() => {
+      if (Date.now() > deadline) return true;
+      ticks += 1;
+      if (ticks % 2 === 1 && this.checkMemoryUsageExceeded()) {
+        memoryLimitExceeded = true;
+        return true;
+      }
+      return false;
+    });
     try {
-      return fn();
+      return { result: fn(), memoryLimitExceeded };
     } finally {
       this.runtime.removeInterruptHandler();
     }
@@ -617,37 +636,50 @@ export class QuickJsSandbox {
       return module.exports;
     })()`;
 
-    const evalRes = this.withInterrupt(timeoutMs, () =>
+    const { result: evalRes, memoryLimitExceeded } = this.withInterrupt(timeoutMs, () =>
       this.vm.evalCode(wrapped, `layer:${layerId}.cjs`),
     );
 
     if (evalRes.error) {
-      const msg = this.formatErrorHandle(evalRes.error);
+      const rawMsg = this.formatErrorHandle(evalRes.error);
       evalRes.error.dispose();
+      const msg = memoryLimitExceeded
+        ? 'InternalError: out of memory (exceeded 32 MB memory limit)'
+        : rawMsg;
       throw new Error(msg);
     }
 
     const exportsHandle = evalRes.value;
-    const idHandle = this.vm.newString(layerId);
-    const regRes = this.vm.callFunction(
-      this.registerLayerFn,
-      this.vm.undefined,
-      idHandle,
-      exportsHandle,
-    );
-    idHandle.dispose();
-    exportsHandle.dispose();
+    let idHandle: QuickJSHandle | undefined;
+    try {
+      idHandle = this.vm.newString(layerId);
+      const regRes = this.vm.callFunction(
+        this.registerLayerFn,
+        this.vm.undefined,
+        idHandle,
+        exportsHandle,
+      );
+      idHandle.dispose();
+      idHandle = undefined;
+      exportsHandle.dispose();
 
-    if (regRes.error) {
-      const msg = this.formatErrorHandle(regRes.error);
-      regRes.error.dispose();
-      throw new Error(msg);
+      if (regRes.error) {
+        const msg = this.formatErrorHandle(regRes.error);
+        regRes.error.dispose();
+        throw new Error(msg);
+      }
+
+      const presentJson = this.vm.getString(regRes.value);
+      regRes.value.dispose();
+      const present = JSON.parse(presentJson) as ServerHookName[];
+      this.layerHooks.set(layerId, new Set(present));
+    } catch (err) {
+      if (idHandle) {
+        idHandle.dispose();
+        exportsHandle.dispose();
+      }
+      throw err;
     }
-
-    const presentJson = this.vm.getString(regRes.value);
-    regRes.value.dispose();
-    const present = JSON.parse(presentJson) as ServerHookName[];
-    this.layerHooks.set(layerId, new Set(present));
   }
 
   loadLayer(layerId: string, serverCode: string, timeoutMs = 50): void {
@@ -720,31 +752,54 @@ export class QuickJsSandbox {
     let dtHandle: QuickJSHandle | undefined;
     let inputsHandle: QuickJSHandle | undefined;
 
+    const disposeLocals = (): void => {
+      if (idHandle) {
+        idHandle.dispose();
+        idHandle = undefined;
+      }
+      if (hookHandle) {
+        hookHandle.dispose();
+        hookHandle = undefined;
+      }
+      if (dtHandle) {
+        dtHandle.dispose();
+        dtHandle = undefined;
+      }
+      if (inputsHandle) {
+        inputsHandle.dispose();
+        inputsHandle = undefined;
+      }
+    };
+
     try {
       idHandle = this.vm.newString(layerId);
       hookHandle = this.vm.newString(hook);
       dtHandle = this.vm.newNumber(args.dt ?? 0);
-      inputsHandle = args.inputs
-        ? this.vm.newString(JSON.stringify(args.inputs))
-        : this.vm.undefined;
+      if (args.inputs) {
+        inputsHandle = this.vm.newString(JSON.stringify(args.inputs));
+      }
 
-      const res = this.withInterrupt(args.timeoutMs, () =>
+      const { result: res, memoryLimitExceeded } = this.withInterrupt(args.timeoutMs, () =>
         this.vm.callFunction(
           this.runHookFn,
           this.vm.undefined,
           idHandle!,
           hookHandle!,
           dtHandle!,
-          inputsHandle!,
+          inputsHandle ?? this.vm.undefined,
         ),
       );
 
       const durationMs = performance.now() - t0;
 
       if (res.error) {
-        const msg = this.formatErrorHandle(res.error);
+        const rawMsg = this.formatErrorHandle(res.error);
         res.error.dispose();
-        if (/out of memory/i.test(msg)) {
+        const msg = memoryLimitExceeded
+          ? 'InternalError: out of memory (exceeded 32 MB memory limit)'
+          : rawMsg;
+        disposeLocals();
+        if (memoryLimitExceeded || /out of memory/i.test(msg)) {
           this.rebuildAfterFatal(layerId);
         }
         return { ok: false, durationMs, error: msg, commands: [] };
@@ -752,6 +807,7 @@ export class QuickJsSandbox {
 
       const outJson = this.vm.getString(res.value);
       res.value.dispose();
+      disposeLocals();
       const parsed = JSON.parse(outJson) as RawHookPayload;
 
       return {
@@ -770,15 +826,13 @@ export class QuickJsSandbox {
     } catch (err) {
       const durationMs = performance.now() - t0;
       const msg = err instanceof Error ? err.message : String(err);
+      disposeLocals();
       if (/out of memory|memory/i.test(msg)) {
         this.rebuildAfterFatal(layerId);
       }
       return { ok: false, durationMs, error: msg, commands: [] };
     } finally {
-      idHandle?.dispose();
-      hookHandle?.dispose();
-      dtHandle?.dispose();
-      if (args.inputs) inputsHandle?.dispose();
+      disposeLocals();
     }
   }
 
@@ -802,45 +856,76 @@ export class QuickJsSandbox {
       return module.exports;
     })()`;
 
-    const loadRes = this.withInterrupt(timeoutMs, () =>
+    const { result: loadRes, memoryLimitExceeded: loadOom } = this.withInterrupt(timeoutMs, () =>
       this.vm.evalCode(wrapped, `render:${layerId}.cjs`),
     );
     if (loadRes.error) {
-      const msg = this.formatErrorHandle(loadRes.error);
+      const rawMsg = this.formatErrorHandle(loadRes.error);
       loadRes.error.dispose();
-      if (/out of memory/i.test(msg)) this.rebuildAfterFatal();
+      const msg = loadOom
+        ? 'InternalError: out of memory (exceeded 32 MB memory limit)'
+        : rawMsg;
+      if (loadOom || /out of memory/i.test(msg)) this.rebuildAfterFatal();
       return { ok: false, opsCount: 0, durationMs: 0, error: msg };
     }
 
-    const modHandle = loadRes.value;
-    const worldJson = JSON.stringify(buildClientRenderWorldView(world, layerId));
-    const worldHandle = this.vm.newString(worldJson);
-    const idHandle = this.vm.newString(layerId);
-    const maxOpsHandle = this.vm.newNumber(CAPS.MAX_DRAW_OPS_PER_LAYER);
+    let modHandle: QuickJSHandle | undefined = loadRes.value;
+    let worldHandle: QuickJSHandle | undefined;
+    let idHandle: QuickJSHandle | undefined;
+    let maxOpsHandle: QuickJSHandle | undefined;
+
+    const disposeLocals = (): void => {
+      if (modHandle) {
+        modHandle.dispose();
+        modHandle = undefined;
+      }
+      if (worldHandle) {
+        worldHandle.dispose();
+        worldHandle = undefined;
+      }
+      if (idHandle) {
+        idHandle.dispose();
+        idHandle = undefined;
+      }
+      if (maxOpsHandle) {
+        maxOpsHandle.dispose();
+        maxOpsHandle = undefined;
+      }
+    };
 
     const t0 = performance.now();
     try {
-      const callRes = this.withInterrupt(timeoutMs, () =>
+      const worldJson = JSON.stringify(buildClientRenderWorldView(world, layerId));
+      worldHandle = this.vm.newString(worldJson);
+      idHandle = this.vm.newString(layerId);
+      maxOpsHandle = this.vm.newNumber(CAPS.MAX_DRAW_OPS_PER_LAYER);
+
+      const { result: callRes, memoryLimitExceeded } = this.withInterrupt(timeoutMs, () =>
         this.vm.callFunction(
           this.renderRunnerFn,
           this.vm.undefined,
-          modHandle,
-          worldHandle,
-          idHandle,
-          maxOpsHandle,
+          modHandle!,
+          worldHandle!,
+          idHandle!,
+          maxOpsHandle!,
         ),
       );
       const durationMs = performance.now() - t0;
 
       if (callRes.error) {
-        const msg = this.formatErrorHandle(callRes.error);
+        const rawMsg = this.formatErrorHandle(callRes.error);
         callRes.error.dispose();
-        if (/out of memory/i.test(msg)) this.rebuildAfterFatal();
+        const msg = memoryLimitExceeded
+          ? 'InternalError: out of memory (exceeded 32 MB memory limit)'
+          : rawMsg;
+        disposeLocals();
+        if (memoryLimitExceeded || /out of memory/i.test(msg)) this.rebuildAfterFatal();
         return { ok: false, opsCount: 0, durationMs, error: msg };
       }
 
       const statsJson = this.vm.getString(callRes.value);
       callRes.value.dispose();
+      disposeLocals();
       const stats = JSON.parse(statsJson) as {
         totalOps: number;
         overflow: boolean;
@@ -868,13 +953,11 @@ export class QuickJsSandbox {
     } catch (err) {
       const durationMs = performance.now() - t0;
       const msg = err instanceof Error ? err.message : String(err);
+      disposeLocals();
       if (/out of memory|memory/i.test(msg)) this.rebuildAfterFatal();
       return { ok: false, opsCount: 0, durationMs, error: msg };
     } finally {
-      modHandle.dispose();
-      worldHandle.dispose();
-      idHandle.dispose();
-      maxOpsHandle.dispose();
+      disposeLocals();
     }
   }
 

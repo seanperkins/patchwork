@@ -97,6 +97,16 @@ const BANNER_COOLDOWN_SEC = 2;
 const SURFACE_KINDS = new Set<SurfaceKind>(['solid', 'bounce', 'hazard', 'zone']);
 const BOUNDS_MODES = new Set<BoundsMode>(['clamp', 'wrap', 'bounce']);
 const HUD_ALIGNS = new Set<HudBadge['align']>(['top', 'left', 'right']);
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function isSafeKey(key: string): boolean {
+  return typeof key === 'string' && key.length > 0 && !FORBIDDEN_KEYS.has(key);
+}
+
+function getOwnPlayer(world: World, playerId: string) {
+  if (!isSafeKey(playerId) || !Object.hasOwn(world.players, playerId)) return undefined;
+  return world.players[playerId];
+}
 
 function clamp(v: number, min: number, max: number): number {
   return v < min ? min : v > max ? max : v;
@@ -151,13 +161,15 @@ export function applyLayerDamage(
   amount: number,
   sourceId?: string | null,
 ): number {
-  const player = world.players[playerId];
+  const player = getOwnPlayer(world, playerId);
   if (!player || !player.alive || player.invulnTimer > 0) return 0;
-  if (!isFiniteNum(amount) || amount <= 0) return 0;
+  if (!isSafeKey(layerId) || !isFiniteNum(amount) || amount <= 0) return 0;
 
   const clamped = Math.min(amount, MAX_DAMAGE_PER_CALL);
-  const layerBuckets = (shellState.damageBuckets[layerId] ??= {});
-  let bucket = layerBuckets[playerId];
+  const layerBuckets = Object.hasOwn(shellState.damageBuckets, layerId)
+    ? shellState.damageBuckets[layerId]
+    : (shellState.damageBuckets[layerId] = {});
+  let bucket = Object.hasOwn(layerBuckets, playerId) ? layerBuckets[playerId] : undefined;
   if (!bucket || world.time - bucket.windowStart >= 1.0) {
     bucket = { windowStart: world.time, total: 0 };
     layerBuckets[playerId] = bucket;
@@ -190,13 +202,15 @@ function applyLayerHeal(
   playerId: string,
   amount: number,
 ): number {
-  const player = world.players[playerId];
+  const player = getOwnPlayer(world, playerId);
   if (!player || !player.alive) return 0;
-  if (!isFiniteNum(amount) || amount <= 0) return 0;
+  if (!isSafeKey(layerId) || !isFiniteNum(amount) || amount <= 0) return 0;
 
   const clamped = Math.min(amount, MAX_HEAL_PER_CALL);
-  const layerBuckets = (shellState.healBuckets[layerId] ??= {});
-  let bucket = layerBuckets[playerId];
+  const layerBuckets = Object.hasOwn(shellState.healBuckets, layerId)
+    ? shellState.healBuckets[layerId]
+    : (shellState.healBuckets[layerId] = {});
+  let bucket = Object.hasOwn(layerBuckets, playerId) ? layerBuckets[playerId] : undefined;
   if (!bucket || world.time - bucket.windowStart >= 1.0) {
     bucket = { windowStart: world.time, total: 0 };
     layerBuckets[playerId] = bucket;
@@ -218,13 +232,15 @@ function applyLayerScore(
   playerId: string,
   delta: number,
 ): number {
-  const player = world.players[playerId];
+  const player = getOwnPlayer(world, playerId);
   if (!player) return 0;
-  if (!isFiniteNum(delta) || delta === 0) return 0;
+  if (!isSafeKey(layerId) || !isFiniteNum(delta) || delta === 0) return 0;
 
   const clamped = clamp(delta, -MAX_SCORE_PER_CALL, MAX_SCORE_PER_CALL);
-  const layerBuckets = (shellState.scoreBuckets[layerId] ??= {});
-  let bucket = layerBuckets[playerId];
+  const layerBuckets = Object.hasOwn(shellState.scoreBuckets, layerId)
+    ? shellState.scoreBuckets[layerId]
+    : (shellState.scoreBuckets[layerId] = {});
+  let bucket = Object.hasOwn(layerBuckets, playerId) ? layerBuckets[playerId] : undefined;
   if (!bucket || world.time - bucket.windowStart >= 1.0) {
     bucket = { windowStart: world.time, total: 0 };
     layerBuckets[playerId] = bucket;
@@ -338,7 +354,7 @@ export function reconcileHookResult(
 
     if (result.playerDeltas) {
       for (const [pid, delta] of Object.entries(result.playerDeltas)) {
-        if (!world.players[pid] || !delta) continue;
+        if (!getOwnPlayer(world, pid) || !delta) continue;
         if (delta.x !== undefined && !isFiniteNum(delta.x)) {
           return { ok: false, capExceeded: false, cues, error: `Non-finite player.x for ${pid}` };
         }
@@ -401,7 +417,7 @@ export function reconcileHookResult(
 
     if (result.inputs && tickInputs) {
       for (const [pid, edit] of Object.entries(result.inputs)) {
-        if (!tickInputs[pid] || !edit) continue;
+        if (!isSafeKey(pid) || !Object.hasOwn(tickInputs, pid) || !edit) continue;
         if (edit.aimX !== undefined && !isFiniteNum(edit.aimX)) {
           return { ok: false, capExceeded: false, cues, error: `Non-finite inputs.aimX` };
         }
@@ -626,7 +642,7 @@ export function reconcileHookResult(
   const prevHudLen = world.hud.length;
   const prevTags = new Map<string, Record<string, unknown>>();
   for (const pid of sanitizedPlayerTags.keys()) {
-    const p = world.players[pid];
+    const p = getOwnPlayer(world, pid);
     if (p) prevTags.set(pid, p.tags);
   }
 
@@ -637,7 +653,7 @@ export function reconcileHookResult(
 
   if (result.playerDeltas) {
     for (const [pid, delta] of Object.entries(result.playerDeltas)) {
-      const p = world.players[pid];
+      const p = getOwnPlayer(world, pid);
       if (!p || !delta) continue;
       if (delta.x !== undefined) p.x = clamp(delta.x, 0, world.arena.width);
       if (delta.y !== undefined) p.y = clamp(delta.y, 0, world.arena.height);
@@ -676,8 +692,8 @@ export function reconcileHookResult(
 
   if (result.inputs && tickInputs) {
     for (const [pid, edit] of Object.entries(result.inputs)) {
+      if (!isSafeKey(pid) || !Object.hasOwn(tickInputs, pid) || !edit) continue;
       const target = tickInputs[pid];
-      if (!target || !edit) continue;
       if (edit.up !== undefined) target.up = Boolean(edit.up);
       if (edit.down !== undefined) target.down = Boolean(edit.down);
       if (edit.left !== undefined) target.left = Boolean(edit.left);
@@ -732,17 +748,21 @@ export function reconcileHookResult(
         break;
       }
       case 'setPlayerMod': {
-        if (world.players[cmd.playerId]) {
-          const layerMap = (shellState.layerMods.playerMods[layerId] ??= {});
-          const existing = layerMap[cmd.playerId] ?? {};
+        if (getOwnPlayer(world, cmd.playerId) && isSafeKey(layerId)) {
+          const layerMap = Object.hasOwn(shellState.layerMods.playerMods, layerId)
+            ? shellState.layerMods.playerMods[layerId]
+            : (shellState.layerMods.playerMods[layerId] = {});
+          const existing = Object.hasOwn(layerMap, cmd.playerId) ? layerMap[cmd.playerId] : {};
           layerMap[cmd.playerId] = { ...existing, ...(extra as PlayerMod) };
         }
         break;
       }
       case 'clearPlayerMod': {
         if (cmd.playerId) {
-          delete shellState.layerMods.playerMods[layerId]?.[cmd.playerId];
-        } else {
+          if (isSafeKey(cmd.playerId) && Object.hasOwn(shellState.layerMods.playerMods, layerId)) {
+            delete shellState.layerMods.playerMods[layerId][cmd.playerId];
+          }
+        } else if (isSafeKey(layerId)) {
           delete shellState.layerMods.playerMods[layerId];
         }
         break;

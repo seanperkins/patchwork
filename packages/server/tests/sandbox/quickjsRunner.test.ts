@@ -63,13 +63,25 @@ describe('QuickJsSandbox & worldReconciler', () => {
     expect(asyncRes.ok).toBe(false);
   });
 
-  it('enforces 32 MB memory cap on allocation bomb without crashing Node', async () => {
+  it('enforces 32 MB memory cap with OOM error on string and array bombs without use-after-free', async () => {
     const sb = await makeSandbox();
     const { world } = createSeedWorld('arena', [
       { id: 'p1', name: 'Alice', color: '#f00' },
     ]);
 
-    const bombCjs = `
+    const stringBombCjs = `
+      exports.update = function() {
+        let s = 'x';
+        for (let i = 0; i < 40; i++) s = s + s;
+      };
+    `;
+    sb.loadLayer('str-bomb', stringBombCjs);
+    sb.setWorldSnapshot(world);
+    const strRes = sb.runHook('str-bomb', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 2000 });
+    expect(strRes.ok).toBe(false);
+    expect(strRes.error).toMatch(/out of memory/i);
+
+    const arrayBombCjs = `
       exports.update = function() {
         const arr = [];
         for (let i = 0; i < 100000; i++) {
@@ -77,13 +89,12 @@ describe('QuickJsSandbox & worldReconciler', () => {
         }
       };
     `;
-    sb.loadLayer('bomb', bombCjs);
+    sb.loadLayer('arr-bomb', arrayBombCjs);
     sb.setWorldSnapshot(world);
-    const res = sb.runHook('bomb', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 250 });
-    expect(res.ok).toBe(false);
-    expect(res.error).toBeTruthy();
+    const arrRes = sb.runHook('arr-bomb', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 5000 });
+    expect(arrRes.ok).toBe(false);
+    expect(arrRes.error).toMatch(/out of memory/i);
 
-    // Sandbox remains usable (or recovers cleanly) after OOM
     sb.loadLayer('healthy', 'exports.update = function(w, dt, inp, api) { api.state.ok = true; };');
     sb.setWorldSnapshot(world);
     const healthyRes = sb.runHook('healthy', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
@@ -316,6 +327,54 @@ describe('QuickJsSandbox & worldReconciler', () => {
     const nanRes = sb.runRenderTest(nanCompiled.renderTestCode, world, 'nan-render', 50);
     expect(nanRes.ok).toBe(false);
     expect(nanRes.error).toMatch(/non-finite/i);
+
+    const oomRenderCompiled = await compileLayerSource(`
+      export function render() {
+        let s = 'x';
+        for (let i = 0; i < 40; i++) s = s + s;
+      }
+    `);
+    const oomRenderRes = sb.runRenderTest(oomRenderCompiled.renderTestCode, world, 'oom-render', 2000);
+    expect(oomRenderRes.ok).toBe(false);
+    expect(oomRenderRes.error).toMatch(/out of memory/i);
+
+    const afterOomRes = sb.runRenderTest(goodCompiled.renderTestCode, world, 'good-after-oom', 50);
+    expect(afterOomRes.ok).toBe(true);
+  });
+
+  it('prevents host Object.prototype pollution when api commands target __proto__ playerId', () => {
+    const { world, shellState } = createSeedWorld('arena', [
+      { id: 'p1', name: 'Alice', color: '#f00' },
+    ]);
+
+    const rec = reconcileHookResult(
+      world,
+      shellState,
+      'hostile-proto',
+      {
+        ok: true,
+        durationMs: 1,
+        playerDeltas: {
+          __proto__: { x: 123 },
+        },
+        commands: [
+          { cmd: 'score', playerId: '__proto__', delta: 5 },
+          { cmd: 'damage', playerId: '__proto__', amount: 10 },
+          { cmd: 'heal', playerId: '__proto__', amount: 10 },
+          { cmd: 'setPlayerMod', playerId: '__proto__', mod: { speedMult: 2 } },
+          { cmd: 'clearPlayerMod', playerId: '__proto__' },
+        ],
+      },
+      false,
+    );
+
+    expect(rec.ok).toBe(true);
+    const proto = Object.prototype as Record<string, unknown>;
+    expect(proto.score).toBeUndefined();
+    expect(proto.total).toBeUndefined();
+    expect(proto.hp).toBeUndefined();
+    expect(proto.speedMult).toBeUndefined();
+    expect(proto.x).toBeUndefined();
   });
 
   it('freezes built-in prototypes inside QuickJS so one layer cannot pollute another', async () => {

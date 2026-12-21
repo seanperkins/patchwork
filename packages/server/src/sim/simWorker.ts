@@ -234,6 +234,13 @@ async function main(): Promise<void> {
             inputs: hookInputs,
             timeoutMs: hookTimeoutMs,
           });
+        } catch (err) {
+          res = {
+            ok: false,
+            durationMs: performance.now() - t0,
+            error: err instanceof Error ? err.message : String(err),
+            commands: [],
+          };
         } finally {
           clearSabActive();
         }
@@ -282,6 +289,13 @@ async function main(): Promise<void> {
             inputs: hookInputs,
             timeoutMs: hookTimeoutMs,
           });
+        } catch (err) {
+          res = {
+            ok: false,
+            durationMs: performance.now() - t0,
+            error: err instanceof Error ? err.message : String(err),
+            commands: [],
+          };
         } finally {
           clearSabActive();
         }
@@ -372,6 +386,20 @@ async function main(): Promise<void> {
         error: `Layer cap reached (${CAPS.MAX_STORED_LAYERS})`,
       });
       return;
+    }
+
+    const existingIds = new Set(layers.map((l) => l.layerId));
+    const seenBatchIds = new Set<string>();
+    for (const item of batch.layers) {
+      if (existingIds.has(item.layerId) || seenBatchIds.has(item.layerId)) {
+        post({
+          type: 'sim:batch_failed',
+          reqId,
+          error: `Duplicate layerId in batch: ${item.layerId}`,
+        });
+        return;
+      }
+      seenBatchIds.add(item.layerId);
     }
 
     const checkpoint: SimCheckpoint = {
