@@ -1392,10 +1392,15 @@ export function update() {}
   });
 
   it('discards stale timed-out cook attempts after player resubmits on the same turnId ([stale-attempt])', async () => {
-    const gen = new ControlledGenerator(async (ctx) => ({
-      status: 'ok',
-      source: makeSimpleLayerSource(ctx.prompt.includes('FIRST') ? 'FIRST' : 'SECOND'),
-    }));
+    const gen = new ControlledGenerator(async (ctx) => {
+      if (ctx.prompt.includes('SECOND')) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      return {
+        status: 'ok',
+        source: makeSimpleLayerSource(ctx.prompt.includes('FIRST') ? 'FIRST' : 'SECOND'),
+      };
+    });
     const srv = await startServer({
       generator: gen,
       timers: { cookTimeoutMs: 350 },
@@ -1649,5 +1654,135 @@ export function update() {}
       if (prevHost === undefined) delete process.env.CHAOS_HOST;
       else process.env.CHAOS_HOST = prevHost;
     }
+  });
+
+  it('keeps joining client connected and fizzles turn when a held commit throws on drain ([held-commit-isolation])', async () => {
+    let releaseCook!: () => void;
+    const gen = new ControlledGenerator(async () => {
+      await new Promise<void>((r) => {
+        releaseCook = r;
+      });
+      return { status: 'ok', source: makeSimpleLayerSource('held_fail') };
+    });
+    const srv = await startServer({
+      generator: gen,
+      timers: { emptyRoomExpiryMs: 5000, seatHoldMs: 5000 },
+    });
+
+    const host = await connectClient(srv.port);
+    host.send({
+      type: 'room:create',
+      playerName: 'Host',
+      seed: 'arena',
+      mode: 'exquisite_corpse',
+      revealMode: 'open',
+    });
+    const j1 = await host.waitFor<Extract<ServerMessage, { type: 'room:joined' }>>(
+      (m) => m.type === 'room:joined',
+    );
+
+    host.send({ type: 'room:start' });
+    await host.waitFor((m) => m.type === 'room:phase' && m.phase === 'plotting');
+    host.send({ type: 'turn:submit_prompt', prompt: 'held failing commit' });
+    await host.waitFor((m) => m.type === 'room:phase' && m.phase === 'cooking');
+
+    const room = srv.roomManager.getRoom(j1.roomCode)!;
+    room.simHost.stageBatch = async () => {
+      throw new Error('SimWorker restarted during request');
+    };
+
+    await host.close();
+    await new Promise((r) => setTimeout(r, 80));
+    releaseCook();
+    await new Promise((r) => setTimeout(r, 250));
+
+    const guest = await connectClient(srv.port);
+    guest.send({ type: 'room:join', roomCode: j1.roomCode, playerName: 'Joiner' });
+    const j2 = await guest.waitFor<Extract<ServerMessage, { type: 'room:joined' }>>(
+      (m) => m.type === 'room:joined',
+      5000,
+    );
+
+    const recoveredPhase = await guest.waitFor<Extract<ServerMessage, { type: 'room:phase' }>>(
+      (m) => m.type === 'room:phase' && m.phase === 'plotting',
+      5000,
+    );
+    expect(recoveredPhase.phase).toBe('plotting');
+    expect(room.getConnectedPlayerIds()).toEqual([j2.playerId]);
+    expect(guest.messages.filter((m) => m.type === 'room:error')).toHaveLength(0);
+  });
+
+  it('recovers active phase and preserves checkpoint if SimWorker restarts during room:undo ([undo-crash-stuck])', async () => {
+    let hangCookResolve: (() => void) | null = null;
+    const gen = new ControlledGenerator(async (ctx, sig) => {
+      if (ctx.prompt.includes('hang-wave')) {
+        await new Promise<void>((r) => {
+          hangCookResolve = r;
+          sig.addEventListener('abort', () => r(), { once: true });
+        });
+        throw new Error('aborted');
+      }
+      return { status: 'ok', source: makeSimpleLayerSource('wave_undo_base') };
+    });
+
+    const srv = await startServer({ generator: gen });
+    const host = await connectClient(srv.port);
+    host.send({
+      type: 'room:create',
+      playerName: 'Host',
+      seed: 'arena',
+      mode: 'chaos_code',
+      revealMode: 'open',
+    });
+    const j1 = await host.waitFor<Extract<ServerMessage, { type: 'room:joined' }>>(
+      (m) => m.type === 'room:joined',
+    );
+    host.send({ type: 'room:start' });
+    await host.waitFor((m) => m.type === 'room:phase' && m.phase === 'wave_plotting');
+
+    host.send({ type: 'turn:submit_prompt', prompt: 'first wave layer' });
+    await host.waitFor((m) => m.type === 'layer:manifest' && m.layers.length === 1, 8000);
+    host.send({ type: 'turn:next' });
+    await host.waitFor(
+      (m) => m.type === 'room:phase' && m.phase === 'wave_plotting' && m.turnState.turnId >= 2,
+    );
+
+    host.send({ type: 'turn:submit_prompt', prompt: 'hang-wave' });
+    await host.waitFor((m) => m.type === 'room:phase' && m.phase === 'wave_cooking');
+
+    const room = srv.roomManager.getRoom(j1.roomCode)!;
+    const origRestore = room.simHost.restoreCheckpoint.bind(room.simHost);
+    room.simHost.restoreCheckpoint = async (cp, ids, info) => {
+      const rpc = origRestore(cp, ids, info);
+      room.simHost._terminateWorkerUnexpectedly();
+      return rpc;
+    };
+
+    const errIdx = host.messages.length;
+    host.send({ type: 'room:undo' });
+    const undoErr = await host.waitFor<Extract<ServerMessage, { type: 'room:error' }>>(
+      (m) => m.type === 'room:error',
+      5000,
+      errIdx,
+    );
+    expect(undoErr.message).toMatch(/restarted|failed/i);
+
+    const recoveredPhase = await host.waitFor<Extract<ServerMessage, { type: 'room:phase' }>>(
+      (m) => m.type === 'room:phase' && m.phase === 'wave_plotting',
+      5000,
+      errIdx,
+    );
+    expect(recoveredPhase.phase).toBe('wave_plotting');
+
+    room.simHost.restoreCheckpoint = origRestore;
+    const retryUndoIdx = host.messages.length;
+    host.send({ type: 'room:undo' });
+    const undone = await host.waitFor<Extract<ServerMessage, { type: 'layer:manifest' }>>(
+      (m) => m.type === 'layer:manifest' && m.layers.length === 0,
+      5000,
+      retryUndoIdx,
+    );
+    expect(undone.layers).toHaveLength(0);
+    hangCookResolve?.();
   });
 });

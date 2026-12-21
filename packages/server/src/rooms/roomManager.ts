@@ -283,6 +283,7 @@ export class Room {
     abortController: AbortController;
     allowAbortedSignal?: boolean;
     run: () => Promise<void>;
+    onError: (err: unknown) => void;
   }> = [];
   private readonly activeRetryLayerIds = new Set<string>();
 
@@ -1022,34 +1023,38 @@ export class Room {
         if (wasTurnPaused && this.turnMachine.phase !== 'lobby') {
           this.broadcastPhase();
         }
-
-        await this.drainHeldCommits();
       });
     } catch (err) {
-      if (seat.conn === conn) {
-        seat.connected = false;
-        seat.conn = null;
-      }
-      if (!isReconnect) {
-        this.clearSeatTimers(seat);
-        this.seats.delete(seat.id);
-        if (this.hostId === seat.id) {
-          const nextHost = [...this.seats.values()]
-            .filter((s) => s.connected)
-            .sort((a, b) => a.joinedAt - b.joinedAt)[0];
-          this.hostId = nextHost?.id ?? '';
+      if (!joinOk) {
+        if (seat.conn === conn) {
+          seat.connected = false;
+          seat.conn = null;
         }
-      } else if (this.getConnectedCount() > 0) {
-        this.armDisconnectTimersForSeat(seat);
+        if (!isReconnect) {
+          this.clearSeatTimers(seat);
+          this.seats.delete(seat.id);
+          if (this.hostId === seat.id) {
+            const nextHost = [...this.seats.values()]
+              .filter((s) => s.connected)
+              .sort((a, b) => a.joinedAt - b.joinedAt)[0];
+            this.hostId = nextHost?.id ?? '';
+          }
+        } else if (this.getConnectedCount() > 0) {
+          this.armDisconnectTimersForSeat(seat);
+        }
+        if (this.getConnectedCount() === 0 && !this.destroyed) {
+          this.scheduleEmptyRoomPause();
+        }
+        sendJson(ws, {
+          type: 'room:error',
+          message: err instanceof Error ? err.message : 'Failed to join room.',
+        });
+        return null;
       }
-      if (this.getConnectedCount() === 0 && !this.destroyed) {
-        this.scheduleEmptyRoomPause();
-      }
-      sendJson(ws, {
-        type: 'room:error',
-        message: err instanceof Error ? err.message : 'Failed to join room.',
-      });
-      return null;
+    }
+
+    if (joinOk && this.heldCommits.length > 0 && !this.destroyed) {
+      this.enqueueSafeMutation(() => this.drainHeldCommits());
     }
 
     return joinOk ? conn : null;
@@ -1225,7 +1230,11 @@ export class Room {
       if (next.turnId !== this.turnMachine.turnId) continue;
       if (next.abortController !== this.activeCookAbort) continue;
       if (!next.allowAbortedSignal && next.abortController.signal.aborted) continue;
-      await next.run();
+      try {
+        await next.run();
+      } catch (err) {
+        next.onError(err);
+      }
     }
   }
 
@@ -1702,8 +1711,30 @@ export class Room {
           this.broadcastPhase();
         };
 
+        const onStageError = (err: unknown) => {
+          if (
+            !this.destroyed &&
+            this.activeCookAbort === ac &&
+            this.turnMachine.turnId === expectedTurnId &&
+            (this.turnMachine.phase === 'cooking' || this.turnMachine.phase === 'committing')
+          ) {
+            this.handleExquisiteFizzle(
+              authorId,
+              attemptId,
+              err instanceof Error ? err.message : 'Mutation failed.',
+              expectedTurnId,
+              layerId,
+            );
+          }
+        };
+
         if (this.simPaused || this.getConnectedCount() === 0) {
-          this.heldCommits.push({ turnId: expectedTurnId, abortController: ac, run: stageAction });
+          this.heldCommits.push({
+            turnId: expectedTurnId,
+            abortController: ac,
+            run: stageAction,
+            onError: onStageError,
+          });
         } else {
           await this.enqueueMutation(async () => {
             if (
@@ -1719,6 +1750,7 @@ export class Room {
                 turnId: expectedTurnId,
                 abortController: ac,
                 run: stageAction,
+                onError: onStageError,
               });
               return;
             }
@@ -1988,12 +2020,24 @@ export class Room {
         this.broadcastPhase();
       };
 
+      const onWaveStageError = () => {
+        if (
+          !this.destroyed &&
+          this.activeCookAbort === ac &&
+          this.turnMachine.turnId === expectedTurnId
+        ) {
+          this.pushBanner('Chaos Wave failed live staging!', '#f43f5e');
+          this.startWavePlotting(true);
+        }
+      };
+
       if (this.simPaused || this.getConnectedCount() === 0) {
         this.heldCommits.push({
           turnId: expectedTurnId,
           abortController: ac,
           allowAbortedSignal: true,
           run: stageWaveAction,
+          onError: onWaveStageError,
         });
       } else {
         this.enqueueSafeMutation(
@@ -2011,21 +2055,13 @@ export class Room {
                 abortController: ac,
                 allowAbortedSignal: true,
                 run: stageWaveAction,
+                onError: onWaveStageError,
               });
               return;
             }
             await stageWaveAction();
           },
-          () => {
-            if (
-              !this.destroyed &&
-              this.activeCookAbort === ac &&
-              this.turnMachine.turnId === expectedTurnId
-            ) {
-              this.pushBanner('Chaos Wave failed live staging!', '#f43f5e');
-              this.startWavePlotting(true);
-            }
-          },
+          onWaveStageError,
         );
       }
     };
@@ -2399,6 +2435,8 @@ export class Room {
       sendJson(conn.ws, { type: 'room:error', message: 'Only the host can undo.' });
       return;
     }
+    let poppedCheckpoint: RoomCheckpoint | undefined;
+    let abortedCook = false;
     this.enqueueSafeMutation(
       async () => {
         if (this.destroyed) return;
@@ -2406,9 +2444,11 @@ export class Room {
         if (!cp) {
           return;
         }
+        poppedCheckpoint = cp;
 
         this.abortActiveCook();
         this.turnMachine.nextTurnId();
+        abortedCook = true;
 
         const activeRosterInfo = this.getActiveRosterInfo();
         const activeRosterIds = activeRosterInfo.map((p) => p.id);
@@ -2417,6 +2457,7 @@ export class Room {
           activeRosterIds,
           activeRosterInfo,
         );
+        poppedCheckpoint = undefined;
 
         this.layers.length = 0;
         for (let i = 0; i < cp.layersSnapshot.length; i++) {
@@ -2442,6 +2483,13 @@ export class Room {
         }
       },
       (err) => {
+        if (poppedCheckpoint) {
+          this.checkpoints.push(poppedCheckpoint);
+          poppedCheckpoint = undefined;
+        }
+        if (abortedCook && !this.destroyed && this.turnMachine.phase !== 'lobby') {
+          this.enterNextActivePhase(false);
+        }
         sendJson(conn.ws, {
           type: 'room:error',
           message: err instanceof Error ? err.message : 'Undo failed.',
@@ -2455,17 +2503,19 @@ export class Room {
       sendJson(conn.ws, { type: 'room:error', message: 'Only the host can reset the round.' });
       return;
     }
+    let abortedCook = false;
     this.enqueueSafeMutation(
       async () => {
         if (this.destroyed) return;
         this.abortActiveCook();
         this.turnMachine.nextTurnId();
-        this.checkpoints.length = 0;
+        abortedCook = true;
 
         const { stackRevision, timelineEpoch } = await this.simHost.resetRound(
           this.settings.seed,
           this.getActiveRosterInfo(),
         );
+        this.checkpoints.length = 0;
         const snap = this.simHost.getSnapshot();
 
         this.publishRevision({
@@ -2480,6 +2530,9 @@ export class Room {
         }
       },
       (err) => {
+        if (abortedCook && !this.destroyed && this.turnMachine.phase !== 'lobby') {
+          this.enterNextActivePhase(false);
+        }
         sendJson(conn.ws, {
           type: 'room:error',
           message: err instanceof Error ? err.message : 'Reset round failed.',
@@ -2512,6 +2565,7 @@ export class Room {
 
     // Validate Gate 1 + Gate 2 in isolation FIRST without touching the live room or active turn!
     void (async () => {
+      let abortedCook = false;
       try {
         const compiledRes = await validateAndCompileMonsterImport(
           snapshot,
@@ -2527,9 +2581,8 @@ export class Room {
           if (this.destroyed) return;
           this.abortActiveCook();
           this.turnMachine.nextTurnId();
-          this.checkpoints.length = 0;
+          abortedCook = true;
 
-          this.settings = { ...snapshot.settings, seed: snapshot.seed };
           const importBatchId = `import_${this.nextBatchSeq++}`;
           const hostName = this.seats.get(this.hostId)?.name ?? 'Host';
 
@@ -2553,7 +2606,7 @@ export class Room {
           }));
 
           const { stackRevision, timelineEpoch } = await this.simHost.replaceMatch(
-            this.settings.seed,
+            snapshot.seed,
             newLayers.map((l) => ({
               layerId: l.layerId,
               version: l.version,
@@ -2563,6 +2616,8 @@ export class Room {
             this.getActiveRosterInfo(),
           );
 
+          this.checkpoints.length = 0;
+          this.settings = { ...snapshot.settings, seed: snapshot.seed };
           this.layers.length = 0;
           this.layers.push(...newLayers);
 
@@ -2580,6 +2635,9 @@ export class Room {
         });
       } catch (err) {
         if (!this.destroyed) {
+          if (abortedCook && this.turnMachine.phase !== 'lobby') {
+            this.enterNextActivePhase(false);
+          }
           this.sendToPlayer(conn.playerId, {
             type: 'room:error',
             message: err instanceof Error ? err.message : 'Import failed.',
