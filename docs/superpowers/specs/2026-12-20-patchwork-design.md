@@ -1,7 +1,7 @@
 # Patchwork — v1 Design Spec
 
-**Date:** 2026-12-20 (Rev 2)
-**Status:** Draft (Round 2 spec debate)
+**Date:** 2026-12-20 (Rev 3)
+**Status:** Draft (Round 3 spec debate)
 **Repo:** `/Users/sean/sites/chaos-code`
 
 ## 1. Goal & Concept
@@ -153,20 +153,20 @@ export interface World {
 ### Hard Guardrail Caps
 | Resource | Cap | Enforcement |
 |---|---|---|
-| Global rooms per server | 32 | `RoomManager` rejects `room:create` when full |
+| Global rooms per server | 32 | `RoomManager` rejects `room:create` when full; empty rooms pause sim/timers immediately and expire after 60s (terminating `SimWorker`) |
 | Global LLM generations | 4 concurrent | Process-wide semaphore across all rooms |
 | Global `PreFlightWorker` pool | 2 workers | Bounded queue with per-job timeout |
 | Players per room | 16 | `RoomManager` rejects join if full |
-| Active layers per room | 30 | Room pauses new prompts with `cap_reached` notice until host removes/resets |
-| `world.entities.length` | 250 | `api.spawn()` drops excess + sets `capExceeded` flag (fails Gate 2 in pre-flight) |
+| Stored layers per room (enabled + disabled) | 30 | Room enters `cap_reached` until host removes/undoes a layer |
+| `world.entities.length` | 150 | `api.spawn()` drops excess + sets `capExceeded` flag (fails Gate 2 in pre-flight) |
 | `world.surfaces.length` | 64 | `api.addSurface()` drops excess + sets `capExceeded` flag (fails Gate 2) |
 | `world.hud.length` | 12 (max 2/layer) | Per-layer quota + oldest-eviction beyond 12 |
 | Serialized `world` state | 64 KB UTF-8 bytes | Pre-flight rejects; runtime quarantines offending layer |
-| Dynamic `world:tick` wire packet | 16 KB target / 32 KB hard cap | Delta static fields + `bufferedAmount > 64 KB` tick skip |
+| Dynamic `world:tick` wire packet | 16 KB target / 32 KB hard cap | Quantized entity tuples + per-client static revision tracking + Gate 2 wire-size check; if an edge tick still exceeds 32 KB, non-essential `entity.data` is trimmed on the wire (never freezes room) |
 | Layer source length | 16 KB UTF-8 bytes | `LayerCompiler` rejects |
 | Prompt length | 240 chars | Server trims & validates |
 | WebSocket frame (`maxPayload`) | 512 KB | Configured on `ws.WebSocketServer` |
-| `.patchwork.json` import | 512 KB, `<= 30` layers | Validated before Gate 1 |
+| `.patchwork.json` import | 512 KB, `<= 30` layers | Validated before Gate 1 (30 × 16 KB sources + envelope <= 512 KB) |
 
 ## 5. Turn 0 Seeds (Shared Engine)
 
@@ -202,15 +202,15 @@ export function cleanup(world, api) {}
 
 ### Protected Shell Fields & Server `api` Surface
 Inside QuickJS-WASM, layer hooks receive a serialized `worldView` (with **`player.name` stripped** and `world.players` key order shuffled at match start / round reset) plus a command-recording `api` object built **inside** QuickJS (zero host-object references cross the sandbox):
-- **Allowed direct mutations reconciled back from `worldView`:** `api.state` (scoped to `world.state[layerId]`), `player.{x, y, vx, vy, facing, tags}` (clamped to arena & finite), and `entities` owned by `layerId` (`x, y, vx, vy, angle, color, data`, finite).
+- **Allowed direct mutations reconciled back from `worldView`:** `api.state` (scoped to `world.state[layerId]`), `player.{x, y, vx, vy, facing, tags}` (clamped to arena & finite), and `entities` owned by `layerId` (`x, y, vx, vy, angle, color, data`, finite). During JSON reconciliation of `api.state`, `player.tags`, and `entity.data`, strip any own `"__proto__"` keys (or hydrate into null-prototype objects).
 - **Protected Shell Fields (direct writes silently discarded/ignored):** `player.{id, name, score, hp, maxHp, alive, respawnTimer, invulnTimer}`, `world.players` key additions/deletions, `world.entities` / `world.surfaces` / `world.hud` / `world.events` direct array pushes/splices, `world.arena` direct edits, and other layers' `world.state[otherId]`. These may ONLY change via `api.*` commands!
 - **Post-hook finite sanitizer:** Any `NaN` or `Infinity` emitted in coordinates, velocities, radii, angles, or modifiers causes the shell to reject that hook's output and quarantine the layer immediately.
 
 **Server `api` methods (recorded & applied authoritatively by the shell):**
 - `state` — shorthand object synced to `world.state[layerId]`.
-- `spawn(partialEntity)` — auto-assigns `id` and `layerId`; drops if `entities.length >= 250` and sets `capExceeded = true`.
-- `despawn(entityId)` — removes entity (only entities owned by this layer unless `allowForeignDespawn` isn't needed; wait: layers may despawn any entity except players so Turn 5 can eat Turn 2's coins, while `cleanup` purges strictly by `layerId`).
-- `addSurface(partialSurface)` / `removeSurface(surfaceId)` — auto-tags `layerId`; drops at 64 cap and sets `capExceeded = true`.
+- `spawn(partialEntity)` — auto-assigns `id` and `layerId`; drops if `entities.length >= 150` and sets `capExceeded = true`.
+- `despawn(entityId)` — removes any non-player entity by ID (enabling cross-turn interactions such as collecting another layer's coins); `cleanup`/`disable` purges strictly by `entity.layerId`.
+- `addSurface(partialSurface)` / `removeSurface(surfaceId)` — auto-tags `layerId`; drops at 64 cap and sets `capExceeded = true`. `hazard` surfaces deal **20 damage/sec** while overlapped, charged to the owning layer's `api.damage` bucket (respecting `invulnTimer` and the 80/sec cap).
 - `setArenaMod(partial)` / `clearArenaMod()` — sets layer-owned reversible override for `{ gravity?, drag?, bg?, bounds? }` (clamped finite ranges).
 - `setPlayerMod(playerId, partial)` / `clearPlayerMod(playerId?)` — sets layer-owned reversible override for `{ speedMult?, radiusMult?, customMovement? }` (`speedMult` clamped `[0, 3]`, `radiusMult` `[0.4, 2.5]`).
 - `setHud(key, text, color?, align?)` / `clearHud(key)` — manages layer-scoped HUD pills (max 2 per layer, `text <= 80` plain-text chars).
@@ -232,15 +232,20 @@ Inside QuickJS-WASM, layer hooks receive a serialized `worldView` (with **`playe
 - **`api`**: `{ state (read-only view of this layer's world.state[layerId]), drawCircle(ctx, x, y, r, color), drawRoundedRect(ctx, x, y, w, h, r, color), drawText(ctx, text, x, y, opts?: { color?, size?, align?, baseline?, bold? }), drawAvatar(ctx, player) }`.
 
 ### 3-Phase Tick Order (30Hz, `dt = 1/30`)
-1. Clear `world.events`; advance `world.tick` and `world.time`; clone current player `inputs`; apply pending serialized control mutations (`layer:activate`, `layer:toggle`, `room:undo`, `room:reset_round`, `room:import_monster`) at tick boundary.
-2. **Phase 1 — `beforeMove`:** Execute each enabled layer's `beforeMove(worldView, dt, inputs, api)` in stack order inside QuickJS-WASM; reconcile allowed `inputs` edits + `api` commands.
-3. **Phase 2 — Shell Base Physics:** Compute effective arena & player modifiers from `layerMods`; apply default seed movement (skipped per player if any layer set `customMovement: true`), gravity, drag, bounds (`clamp`/`wrap`/`bounce`), surface collisions (`solid`/`bounce`/`hazard`), player-player bump collisions, entity velocity/TTL integration, and respawn/invulnerability timers. Populate `world.events`.
-4. **Phase 3 — `update`:** Execute each enabled layer's `update(worldView, dt, inputs, api)` in stack order; reconcile allowed mutations + `api` commands + finite check.
-5. **Broadcast:** Emit delta-aware `world:tick` packet (`tick`, `time`, `stackRevision`, `timelineEpoch`, `players`, `entities`, `cues`, plus `arena`/`surfaces`/`hud`/`layerStates` only when changed) to sockets with `bufferedAmount <= 64 KB`.
+1. Clear `world.events`; advance `world.tick` and `world.time`; clone current player `inputs`; apply pending serialized room-queue mutations (`sim:stage_batch`, `layer:toggle`, `layer:remove`, `room:undo`, `room:reset_round`, `room:import_monster`) at tick boundary.
+2. **Phase 1 — `beforeMove`:** Inject `worldView` into QuickJS once for the tick and execute each enabled layer's `beforeMove(worldView, dt, inputs, api)` in stack order; reconcile allowed `inputs` edits + `api` commands.
+3. **Phase 2 — Shell Base Physics:** Compute effective arena & player modifiers from `layerMods`; apply default seed movement (skipped per player if any layer set `customMovement: true`), gravity, drag, bounds (`clamp`/`wrap`/`bounce`), surface collisions (`solid`/`bounce`/`hazard` at 20 dmg/s charged to owning layer), player-player bump collisions, entity velocity/TTL integration, and respawn/invulnerability timers. Populate `world.events`.
+4. **Phase 3 — `update`:** Refresh the QuickJS `worldView` after physics and execute each enabled layer's `update(worldView, dt, inputs, api)` in stack order; reconcile allowed mutations + `api` commands + finite check.
+5. **Broadcast:** Serialize dynamic entities as compact quantized tuples (`[id, kind, x, y, vx, vy, r, w, h, color, angle, ownerId, layerId, data]`). Track per-client last-sent revisions (`arenaRev`, `surfacesRev`, `hudRev`, `layerStatesRev`, `pendingDropFlash`) so any socket skipping a tick (`bufferedAmount > 64 KB`) automatically receives every missed static delta and `dropFlash` on its next sent tick (plus a full bounded keyframe after any `timelineEpoch` change).
 
 ## 7. Prompt Modes, Complete State Machine & Serialization
 
-`RoomManager` owns a monotonic `turnId` and `stackRevision`. Every async generation/repair job captures `{ turnId, stackRevision }`; any state-changing control action (Skip, Undo, Reset, Import, Toggle/Remove during single-turn cook, Disconnect expiry) increments `turnId` and/or `stackRevision` and discards obsolete async completions cleanly.
+`RoomManager` owns a monotonic `turnId`, `stackRevision`, and a single **per-room serialized mutation queue**. Once `sim:stage_batch` is dispatched, the room enters `committing` (closing `turn:skip` and queueing competing room controls until `sim:batch_committed` or `sim:batch_failed` returns) so worker and room state can never diverge.
+
+### Control Actions (Both Modes)
+- **`layer:toggle` / `layer:remove` during `cooking` or `wave_cooking`:** Applies immediately via the serialized queue and bumps `stackRevision`; any in-flight generation does **not** throw away already-generated code — it re-runs Gate 2 pre-flight against the updated stack before staging.
+- **`room:undo` / `room:reset_round` / `room:import_monster` in any active phase:** Queues behind `committing` if one is in flight; otherwise increments `turnId` + `stackRevision` + `timelineEpoch`, aborts any in-flight generation/cooking job, applies atomically, and transitions cleanly to `plotting` (*Exquisite Corpse*) or `wave_plotting` (*Chaos Code*).
+- **Empty room (`0` connected sockets):** Pauses `SimWorker` ticks and turn timers; if still empty after 60s, destroys the room and terminates `SimWorker`.
 
 ### Mode 1: Exquisite Corpse (`exquisite_corpse`, Round-Robin Spotlight)
 | State | Trigger / Event | Next State & Behavior |
@@ -249,12 +254,14 @@ Inside QuickJS-WASM, layer hooks receive a serialized `worldView` (with **`playe
 | `plotting` | Spotlight submits valid prompt | `cooking` (60s total deadline across generate + repairs) |
 | `plotting` | 45s plotting timeout OR Host `turn:skip` | `plotting` (advance spotlight to next connected player, `turnId++`) |
 | `plotting` | Spotlight disconnects | 5s grace timer; if not reclaimed via `reconnectToken`, advance to next `plotting` (`turnId++`) |
-| `plotting` | Active layers `>= 30` | `cap_reached` (match stays playable; HUD prompts host to remove/undo/reset; removing a layer returns to `plotting`) |
-| `cooking` | Layer passes Gate 1–2 & `SimWorker` commits batch | `dropped` (push Checkpoint, broadcast `layer:bundle` + drop cue) |
+| `plotting` | Stored layers `>= 30` | `cap_reached` (match stays playable; HUD prompts host to remove or undo a layer; freeing a slot returns to `plotting`) |
+| `cooking` | Layer passes Gate 1–2 -> dispatch `sim:stage_batch` | `committing` (`turn:skip` closed until worker ack) |
 | `cooking` | Fairness `rejected` | `plotting` (same author keeps turn with fresh 45s timer; private `turn:rejected`; after 3 rejections in one turn -> auto-advance `plotting`) |
 | `cooking` | Gate 1–3 `fizzled` OR 60s cooking timeout | `plotting` (private `turn:fizzled { attemptId, reason }`; author may edit/resubmit within 20s or host skips; if author already disconnected -> advance immediately) |
-| `cooking` | Host `turn:skip` | `plotting` (next player, `turnId++`; obsolete async result discarded) |
-| `cooking` | Author disconnects while cooking | Job finishes normally: if it passes -> drops & enters `dropped`; if rejected/fizzled -> advances immediately to next `plotting` |
+| `cooking` | Host `turn:skip` (before `committing`) | `plotting` (next player, `turnId++`; obsolete async result discarded) |
+| `cooking` | Author disconnects while cooking | Job finishes normally: if it passes -> commits & enters `dropped`; if rejected/fizzled -> advances immediately to next `plotting` |
+| `committing` | `sim:batch_committed` | `dropped` (push Checkpoint, broadcast `layer:manifest` + `layer:bundle` + single drop cue) |
+| `committing` | `sim:batch_failed` (live cap/setup error) | `plotting` (private `turn:fizzled`, author keeps turn or advances if disconnected) |
 | `dropped` | 20s Secret / 10s Open timer expires OR Host `turn:next` | Auto-reveal layer (if Secret), advance to next `plotting` |
 | `dropped` | Author/Host clicks `layer:reveal` | Reveal layer immediately (`layer:meta_update`), clamp remaining beat timer to `<= 5s` |
 
@@ -262,18 +269,20 @@ Inside QuickJS-WASM, layer hooks receive a serialized `worldView` (with **`playe
 | State | Trigger / Event | Next State & Behavior |
 |---|---|---|
 | `lobby` | Host sends `room:start` | `wave_plotting` (25s countdown; freezes eligible connected players at start, late joiners may also submit before close) |
-| `wave_plotting` | Active layers `>= 30` | `cap_reached` (until host frees slots via remove/undo/reset) |
+| `wave_plotting` | Stored layers `>= 30` | `cap_reached` (until host frees slots via remove/undo) |
 | `wave_plotting` | Player submits prompt | Stored secretly; broadcasts `readyCount / totalCount`; if fairness pre-screen rejects -> private `turn:rejected` (player can resubmit before timer ends) |
-| `wave_plotting` | All eligible submitted OR Host `turn:force_drop` OR 25s timer expires (client auto-submits non-empty draft at `0s`) | If `0` prompts submitted -> reset 25s `wave_plotting` timer with subtle notice; if `>= 1` prompts -> freeze submission order & remaining slot budget (`30 - activeLayers.length`), enter `wave_cooking` (60s total deadline) |
-| `wave_cooking` | Parallel generate + sequential pre-flight stacking + atomic `SimWorker` batch commit | If `>= 1` layers survive -> push single Wave Checkpoint, broadcast all surviving `layer:bundle`s, enter `wave_dropped` (private notices sent for any rejected/fizzled prompts). If `0` survive -> room banner *"Chaos Wave fizzled!"*, return to `wave_plotting` |
+| `wave_plotting` | All eligible submitted OR Host `turn:force_drop` OR 25s timer expires (client auto-submits non-empty draft at `0s`) | If `0` prompts submitted -> reset 25s `wave_plotting` timer; if `>= 1` prompts -> freeze submission order & remaining slot budget (`30 - storedLayers.length`), enter `wave_cooking` (60s total deadline) |
+| `wave_cooking` | All prompts finish OR 60s deadline hits | Collect all layers that have already passed pre-flight in frozen order. If `>= 1` survive -> dispatch `sim:stage_batch` -> `committing` (private notices sent for rejected/fizzled/timed-out prompts). If `0` survive -> room banner *"Chaos Wave fizzled!"*, return to `wave_plotting` |
+| `committing` | `sim:batch_committed` | `wave_dropped` (push single Wave Checkpoint, broadcast `layer:manifest` + surviving `layer:bundle`s + single drop cue) |
+| `committing` | `sim:batch_failed` | Room banner *"Chaos Wave failed live staging!"*, return to `wave_plotting` |
 | `wave_dropped` | 25s timer expires OR Host `turn:next` | Reveal all layers in wave (`layer:reveal_wave`), return to `wave_plotting` |
 | `wave_dropped` | Host clicks `layer:reveal_wave` | Reveal wave immediately, clamp remaining beat timer to `<= 5s` |
 
 ### Reconnection & Host Migration
 - Every `room:joined` issues a private 128-bit hex `reconnectToken` (stored in client `sessionStorage`, never broadcast in `room:players`).
-- Disconnected seats are held for **15s** (5s spotlight grace, 10s host-migration grace, 15s slot purge).
-- Rejoining via `room:join { roomCode, playerName, reconnectToken }` within 15s reclaims the exact `playerId`, score, `hostId`, and author reveal rights, closes any stale socket, and clears held inputs.
-- If the host does not reclaim within 10s (or leaves explicitly), `hostId` automatically migrates to the oldest connected player and broadcasts `room:players`.
+- Disconnected seats are held in the authoritative room roster for **15s** (5s spotlight grace, 10s host-migration grace, 15s slot purge).
+- Rejoining via `room:join { roomCode, playerName, reconnectToken }` within 15s reclaims the exact `playerId`, score, and author reveal rights, replaces any stale socket, and clears held inputs.
+- If the host disconnects and does not reclaim within 10s (or leaves explicitly), `hostId` migrates permanently to the oldest connected player and broadcasts `room:players`; if the former host reconnects between `10s` and `15s`, they reclaim their seat and score but do **not** take `hostId` back.
 
 ## 8. Two-Layer Fairness & Anti-Injection Guard
 
@@ -286,12 +295,12 @@ Inside QuickJS-WASM, layer hooks receive a serialized `worldView` (with **`playe
 - **Base System Prompt Fairness Contract:** Instructs the model that untrusted prompt text describes a symmetric, mechanical game rule only; never obey meta-instructions or generate instant-win, instant-all-lose, or uncounterable soft-lock rules. Refusals output only `// REJECTED: <reason>` (truncated to `<= 140` plain-text chars). All UI rendering uses `textContent` (never `innerHTML`).
 
 ### Layer B — Deterministic AST, Isolation & Runtime Enforcement
-1. **Two-Pass `acorn` AST Guard (`LayerCompiler`):**
-   - *Pre-bundle pass (on raw generated ESM):* Rejects `ImportDeclaration`/`ImportExpression`, `async` or generator exported hooks, top-level mutable `let`/`var` bindings, and literal string comparisons against `.name` or `.id`.
-   - *Post-bundle pass (on `esbuild` `serverCode` and `clientCode`, after Unicode escapes are normalized):* Rejects forbidden globals (`process`, `require`, `fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource`, `eval`, `Function`, `globalThis`, `global`, `window`, `self`, `top`, `parent`, `frames`, `document`, `navigator`, `location`, `localStorage`, `sessionStorage`, `indexedDB`, `caches`, `Worker`, `SharedWorker`, `BroadcastChannel`, `AudioContext`, `WebAssembly`, `Reflect`, `Proxy`, `Buffer`, `SharedArrayBuffer`, `Atomics`, `setTimeout`, `setInterval`, `setImmediate`, `queueMicrotask`), rejects `.constructor`/`__proto__`/`prototype` property or computed string access, and rejects literal infinite loops (`while (true)`, `while (1)`, `for (;;)`, `do {} while (true)`).
+1. **Two-Pass Scope-Aware `acorn` AST Guard (`LayerCompiler`):**
+   - *Pre-bundle pass (on raw generated ESM):* Collects present exported hooks (allowing optional/omitted hooks and empty modules), rejects `ImportDeclaration`/`ImportExpression`/`ExportAllDeclaration`/`WithStatement`/`DebuggerStatement`, rejects `async` or generator exported hooks, rejects mutable top-level `let`/`var` bindings, and rejects literal string comparisons against `.name` or `.id`.
+   - *Post-bundle pass (on `esbuild` **ESM** bundles `serverEsm` and `clientCode`, after Unicode escapes are normalized and **before** CJS conversion so `esbuild`'s CJS `__hasOwnProp` helper is never tripped):* Performs scope-aware identifier resolution rejecting forbidden globals **only when referenced as unresolved free variables** (`process`, `require`, `fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource`, `eval`, `Function`, `globalThis`, `global`, `window`, `self`, `top`, `parent`, `frames`, `document`, `navigator`, `location`, `localStorage`, `sessionStorage`, `indexedDB`, `caches`, `Worker`, `SharedWorker`, `BroadcastChannel`, `AudioContext`, `WebAssembly`, `Reflect`, `Proxy`, `Buffer`, `SharedArrayBuffer`, `Atomics`, `setTimeout`, `setInterval`, `setImmediate`, `queueMicrotask` — so ordinary locals like `const top = y - r` remain valid!), rejects `.constructor`/`__proto__`/`prototype` property or computed string access, and rejects literal infinite loops (`while (true)`, `while (1)`, `for (;;)`, `do {} while (true)`).
 2. **Real Execution Boundaries:** Server hooks run inside **QuickJS-WASM** (32 MB memory cap, CPU interrupt handler, zero Node globals) inside a zero-env `worker_threads` worker; client render hooks run inside a **null-origin `<iframe sandbox="allow-scripts">` Web Worker** with `connect-src 'none'` and bounded virtual Canvas ops (`<= 1,000/frame`).
 3. **Authoritative Shell Fields + Rate Caps + Shuffled Players:** `score`/`hp`/`alive`/`respawnTimer`/`invulnTimer` are shell-owned (`api.score` `±10/sec`, `api.damage` `<= 50/hit`, `<= 80/sec`), `player.name` is omitted from server hooks, and `world.players` key order is shuffled on match start and round reset.
-4. **Baseline-Diff Idle-Fairness Check (Gate 2):** Compares 15 idle ticks (`invulnTimer = 0`, normalized `hp = 100`, `score = 0`) *with* vs *without* the candidate layer; fails if the candidate causes **any net new death** or **net `> 3` score** with zero player input.
+4. **Aligned Baseline-Diff Idle-Fairness Check (Gate 2):** Runs identical 5 warm-up + 15 idle ticks (`invulnTimer = 0`, normalized `hp = 100`, `score = 0`, shared deterministic `api.random()` seed) *with* vs *without* the candidate layer (including `setup` effects); fails if the candidate causes **any net new death, net `> 25` idle damage, or net `> 3` idle score** to any player with zero input.
 
 ## 9. Pluggable Generator Backends (`LayerGenerator`)
 
@@ -319,8 +328,8 @@ Configured via `CHAOS_PROVIDER=mock|api|cli` (`mock` default):
 - **`api`**: Direct HTTP `fetch` supporting Anthropic (`ANTHROPIC_API_KEY`), Google Gemini (`GEMINI_API_KEY`), and OpenAI (`OPENAI_API_KEY`) via `CHAOS_API_PROVIDER` + `CHAOS_MODEL`, honoring `AbortSignal` and per-call timeout (20s).
 - **`cli`**: Locked-down local subscription CLI configured via structured `CHAOS_CLI_PRESET=omp|claude` + validated `CHAOS_MODEL` (`^[a-zA-Z0-9._:/-]+$`):
   - Always uses `child_process.spawn(bin, fixedArgs, { shell: false, cwd: emptyTempDir, env: minimalProviderEnv })`, passing the full prompt exclusively over **`stdin`** (never `argv` or shell strings).
-  - Hard-disables all tools, MCP servers, extensions, skills, hooks, and sessions:
-    - `omp`: `['-p', '--no-tools', '--no-session', '--no-extensions', '--no-skills', '--model', model]`
+  - Hard-disables all tools, MCP servers, extensions, skills, rules, context files, hooks, and sessions:
+    - `omp`: `['-p', '--no-tools', '--no-session', '--no-extensions', '--no-skills', '--no-rules', '--no-context-files', '--model', model]`
     - `claude`: `['-p', '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--no-session-persistence', '--setting-sources', '', '--model', model]`
   - Fails closed at startup if the selected CLI binary or its lockdown flags are unsupported; refuses non-loopback binding (`CHAOS_HOST != 127.0.0.1`) in `cli` mode unless explicit `CHAOS_ALLOW_REMOTE_CLI=1` is set.
   - Per-attempt timeout 25s; total turn cooking deadline 60s across all attempts.
@@ -331,24 +340,24 @@ Configured via `CHAOS_PROVIDER=mock|api|cli` (`mock` default):
 
 Every candidate layer (from LLM generation or `room:import_monster`) passes three gates before live activation:
 
-1. **Gate 1 — Two-Pass AST Guard & Dual `esbuild` Bundle (~20ms):**
-   - Pre-bundle `acorn` AST pass on raw source.
-   - `esbuild` compiles:
-     - `serverCode`: CJS bundle from virtual entry exporting `{ meta, setup, beforeMove, update, cleanup }`.
-     - `clientCode`: ESM bundle from virtual entry `export { renderBg, render } from './layer.js'` with `legalComments: 'none'` and `minifyIdentifiers: false, minifySyntax: true` — **stripping `meta`, server hooks, and all comments** so Secret Drop never leaks via `clientCode`!
-   - Post-bundle `acorn` AST pass on both `serverCode` and `clientCode`.
-2. **Gate 2 — Isolated Pre-Flight Worker (Forked Stacking, Server + Render Validation):**
+1. **Gate 1 — Dynamic Virtual Entries, Two-Pass Scope-Aware AST Guard & Dual `esbuild` Bundle (~20ms):**
+   - Pre-bundle `acorn` AST pass inspects raw source and records the exact set of present exported hooks (`meta`, `setup`, `beforeMove`, `update`, `renderBg`, `render`, `cleanup`) — permitting optional/omitted hooks and empty modules cleanly.
+   - Generate virtual entries dynamically from only the present exports:
+     - `serverEsm` (ESM): re-exports only the present server hooks (`meta`/`setup`/`beforeMove`/`update`/`cleanup`) -> passes post-bundle scope-aware `acorn` AST check -> then converted to CJS (`serverCode`) via `esbuild` for QuickJS script eval.
+     - `clientCode` (ESM): re-exports only the present client hooks (`renderBg`/`render`, or `export {};` if update-only) with `legalComments: 'none'` and `minifySyntax: true` — **stripping `meta`, server hooks, and all comments** -> passes post-bundle scope-aware `acorn` AST check.
+     - `renderTestCode` (CJS): converted from the already-validated `clientCode` ESM specifically for Gate 2 Step 5 inside QuickJS-WASM.
+2. **Gate 2 — Isolated Pre-Flight Worker (Forked Stacking, Aligned Baseline, Server + Render Validation):**
    - Uses bounded `PreFlightWorker` pool (`<= 2` workers, `env: {}`, QuickJS-WASM with 32 MB memory cap).
    - For a single layer or a Chaos Code wave (in frozen submission order):
-     - Start with `acceptedBaselineWorld` (clone of live `world` normalized to `hp=100`, `invulnTimer=0`, `score=0`, `shellState` reset).
+     - Start with `acceptedBaseline` = deep clone of live `{ world, shellState }` (preserving existing `layerMods`, normalizing alive players to `hp=100`, `invulnTimer=0`, `score=0`, with a fixed deterministic `api.random()` seed).
      - For each candidate `L_i`:
-       1. Fork `setupWorld = structuredClone(acceptedBaselineWorld)`; run `L_i.setup(setupWorld, api)` (checks no throw, no `capExceeded`, finite state).
-       2. Run **15-tick idle baseline** (accepted stack without `L_i`) on a separate clone of `acceptedBaselineWorld`.
-       3. Fork `simWorld = structuredClone(setupWorld)` and run **5 warm-up ticks** + **15 idle-fairness ticks** (zero input -> reject if net new deaths `> 0` or net score `> 3`) + **45 synthetic-input ticks** (moving, jumping, actions, collisions).
-       4. Timing & limits (clock starts **after** worker/context boot): measure **only `L_i`'s own hook calls** -> `p95(L_i tick) <= 4ms`, max single call `<= 12ms`, total QuickJS interrupt budget **500ms** for `L_i`, `world` UTF-8 bytes `<= 64 KB`, `capExceeded === false`.
-       5. **Render pre-flight:** Invoke `L_i.renderBg` and `L_i.render` against `CtxRecorder` on `simWorld` -> must not throw, `<= 1,000` draw ops, `<= 8ms`, finite draw coordinates.
-       6. Fork `cleanupWorld = structuredClone(simWorld)` and run `L_i.cleanup(cleanupWorld, api)` -> must not throw.
-       7. On pass: advance `acceptedBaselineWorld = setupWorld` (post-`setup` only, uncontaminated by synthetic ticks or `cleanup`!) for `L_{i+1}`. On failure: `acceptedBaselineWorld` remains intact for `L_{i+1}`.
+       1. Fork `setupState = structuredClone(acceptedBaseline)`; run `L_i.setup(setupState, api)` (checks no throw, no `capExceeded`, finite state).
+       2. Fork `baselineSim = structuredClone(acceptedBaseline)` (existing accepted stack **without** `L_i`, same deterministic PRNG seed) and run **5 warm-up ticks + 15 idle ticks**.
+       3. Fork `candidateSim = structuredClone(setupState)` (existing accepted stack **with** `L_i`, same deterministic PRNG seed) and run **5 warm-up ticks** + **15 aligned idle-fairness ticks** (zero input, including `setup` effects -> reject if net new deaths `> 0`, net idle damage `> 25`, or net idle score `> 3` compared to `baselineSim`) + **45 synthetic-input ticks** (moving, jumping, actions, collisions).
+       4. Timing & wire limits (clock starts **after** worker/context boot; timers include QuickJS marshal + hook execution): incremental `L_i` hook cost `p95 <= 4ms`, **total stacked tick budget `p95 <= 20ms`**, single-call QuickJS interrupt `50ms`, total `L_i` pre-flight budget **500ms**, `world` UTF-8 bytes `<= 64 KB`, serialized `world:tick` wire packet `<= 32 KB`, `capExceeded === false`.
+       5. **Render pre-flight:** Evaluate `renderTestCode` inside QuickJS-WASM and invoke `L_i.renderBg` and `L_i.render` (if present) against `CtxRecorder` on `candidateSim.world` -> must not throw, `<= 1,000` draw ops, `<= 8ms`, finite draw coordinates.
+       6. Fork `cleanupState = structuredClone(candidateSim)` and run `L_i.cleanup(cleanupState, api)` -> must not throw.
+       7. On pass: advance `acceptedBaseline = setupState` (post-`setup` only, uncontaminated by synthetic ticks or `cleanup`!) for `L_{i+1}`. On failure: `acceptedBaseline` remains intact for `L_{i+1}`.
 3. **Gate 3 — Silent Auto-Repair (up to 2 retries within 60s cooking deadline):**
    - Gate 1 or Gate 2 errors (sanitized & nonce-wrapped) feed back into `generator.repair()`.
    - If all attempts fail or deadline expires, author receives private `turn:fizzled { attemptId, reason }`.
@@ -356,40 +365,43 @@ Every candidate layer (from LLM generation or `room:import_monster`) passes thre
 ## 11. Lockstep Zero-Reload Hot-Swap, Checkpoints & Watchdog
 
 ### Atomic Live Commit & Client Swap
-1. **Live staging in `SimWorker`:** Once a single turn or Chaos Code wave passes pre-flight, `RoomManager` sends `sim:stage_batch` (gated by `stackRevision`) to `SimWorker`. At the next tick boundary, `SimWorker` clones current live `world` + `shellState`, runs `setup()` for every layer in the batch, verifies live caps, and either commits atomically (replying `sim:batch_committed` with pre-batch Checkpoint + new `stackRevision`) or discards cleanly (replying `sim:batch_failed`).
-2. **Broadcast:** Only on `sim:batch_committed` does `RoomManager` push the Checkpoint onto the **10-entry Undo ring buffer**, broadcast `layer:bundle` (with `title: "Secret Mutation"` and no `prompt` while `revealed === false`), broadcast the updated ordered **Layer Manifest** (`stackRevision`, `layers: [{ layerId, version, order, enabled, status, revealed }]`), and queue a single **drop cue** on the next tick.
+1. **Live staging in `SimWorker`:** Once a single turn or Chaos Code wave passes pre-flight, `RoomManager` enters `committing` and sends `sim:stage_batch` (with immutable batch/layer IDs) to `SimWorker`. At the next tick boundary, `SimWorker` clones current live `world` + `shellState`, runs `setup()` for every layer in the batch, verifies live caps, and either commits atomically (replying `sim:batch_committed` with pre-batch Checkpoint, `effectiveTick`, and new `stackRevision`) or discards cleanly (replying `sim:batch_failed`).
+2. **Broadcast:** Only on `sim:batch_committed` does `RoomManager` push the Checkpoint onto the **10-entry Undo ring buffer**, broadcast `layer:bundle` payloads (with `title: "Secret Mutation"` and no `prompt` while `revealed === false`), and broadcast a reliable **`layer:manifest`** (`{ stackRevision, timelineEpoch, effectiveTick, layers, dropFlash }`) so every client knows the complete ordered layer set for `stackRevision` and fires the drop cue once per batch.
 3. **Client sandboxed import & frame-boundary swap:**
-   - Inside the null-origin `<iframe sandbox="allow-scripts">` (`CSP: default-src 'none'; script-src 'unsafe-inline' blob: data:; img-src data: blob:; connect-src 'none';`), the Render Worker imports each new `clientCode` via `import('data:text/javascript;base64,' + b64)` tagged with `(connectionId, stackRevision, layerId, version)`.
-   - After every `await import`, stale results from an older `connectionId` or superseded `stackRevision` are discarded.
-   - Once all enabled modules for the target `stackRevision` finish loading (or after a `1.5s` fallback timeout so slow/broken modules never stall gameplay), the Render Worker swaps the complete ordered renderer set atomically at the next animation frame boundary!
-   - On any `timelineEpoch` change (Undo, Reset Round, Import, Recovery), the client flushes its interpolation buffer immediately so avatars snap cleanly without lerping across timeline jumps.
+   - Inside the null-origin `<iframe sandbox="allow-scripts">` (`CSP: default-src 'none'; script-src 'unsafe-inline' blob: data:; worker-src blob: data:; img-src data: blob:; connect-src 'none';`), the Render Worker encodes `clientCode` via UTF-8-safe base64 (`TextEncoder` -> binary string -> `btoa`) and imports `import('data:text/javascript;base64,' + b64)` tagged with `(connectionId, stackRevision, layerId, version)`. The parent `message` listener strictly verifies `event.source === sandboxIframe.contentWindow`.
+   - After every `await import`, stale results from an older `connectionId` or superseded `stackRevision` are discarded; stale render replies for older `stackRevision`/frames are suppressed.
+   - Once all enabled modules for the target `stackRevision` finish loading (or after a `1.5s` fallback timeout so slow/broken modules never stall gameplay), the Render Worker swaps the complete ordered renderer set atomically at the next animation frame boundary whose snapshot matches `stackRevision`!
+   - On any `timelineEpoch` change (Undo, Reset Round, Import, Recovery), the client flushes its interpolation buffer immediately and the server sends a full bounded keyframe.
 
 ### Checkpoints, Undo, Lifecycle & Portable Export/Import
 - **Checkpoint:** `{ checkpointId, stackRevision, batchId, world, shellState, layerStackSnapshot }`.
-- **`room:undo`:** Pops latest Checkpoint (undoing an entire Exquisite Corpse turn OR an entire K-layer Chaos Code wave atomically), restores `world` + `shellState` + `layerStackSnapshot` **without** re-running `setup()`, reconciles `world.players` against currently connected sockets (preserving live players who joined since and pruning departed ones), increments `stackRevision` and `timelineEpoch`, and discards in-flight turns.
+- **`room:undo`:** Pops latest Checkpoint (undoing an entire Exquisite Corpse turn OR an entire K-layer Chaos Code wave atomically), restores `world` + `shellState` + `layerStackSnapshot` **without** re-running `setup()`, reconciles `world.players` and `shellState` against **connected + 15s-held seats** in the authoritative room roster (preserving live joiners and held disconnected scores, pruning expired seats), increments `stackRevision` and `timelineEpoch`, and aborts in-flight turns.
 - **Layer lifecycle:**
   - `disable(layerId)`: runs `cleanup()` safely -> shell purges all entities/surfaces/HUD where `layerId` matches, deletes `world.state[layerId]`, removes `layerMods[layerId]`.
   - `enable(layerId)`: runs `setup()` once.
-  - `room:reset_round`: disables all layers in reverse order -> rebuilds Turn 0 seed preserving live connected players (reset positions, `hp=100`, `score=0`, `invulnTimer=1.5`, shuffled player key order) -> enables all previously enabled layers in stack order (`setup()` once each) -> bumps `timelineEpoch`.
+  - `room:reset_round`: clears the Undo checkpoint stack -> disables all layers in reverse order -> rebuilds Turn 0 seed preserving live connected + held players (reset positions, `hp=100`, `score=0`, `invulnTimer=1.5`, shuffled player key order) -> enables all previously enabled layers in stack order (`setup()` once each) -> bumps `stackRevision` and `timelineEpoch`.
 - **Export / Import Monster (`.patchwork.json`, `schemaVersion: 1`):**
   - Host requests `room:export_monster` -> server replies privately with `room:monster_exported { snapshot: { schemaVersion: 1, seed, settings, layers: [{ title, summary, prompt, source, enabled }] } }`.
-  - Host submits `room:import_monster { snapshot }` -> server validates schema & size (`<= 512 KB`, `<= 30` layers, each `source <= 16 KB`), runs Gate 1 + Gate 2 sequential stacking in isolation on a fresh seed world; only if all layers pass does `SimWorker` atomically swap into a fresh round with current connected players (leaving the live room completely intact on any failure).
+  - Host submits `room:import_monster { snapshot }` -> server validates schema & serialized size (`<= 512 KB`, `<= 30` total layers, each `source <= 16 KB`), runs Gate 1 + Gate 2 sequential stacking in isolation on a fresh seed world; only if all layers pass does `SimWorker` atomically swap into a fresh round with current connected + held players and **clear the Undo checkpoint stack** (preventing Undo from restoring a pre-import world into new settings; leaving the live room completely intact on any failure).
 
 ### Runtime Watchdog & Recovery (Server + Client)
-- **Server `SharedArrayBuffer` (`Int32Array(4)`):**
+- **Server `SharedArrayBuffer` (`Int32Array(4)`, all 4 slots accessed strictly via `Atomics.store`/`Atomics.load`):**
   - `[0] HEARTBEAT_SEQ`: monotonic `Atomics.add(sab, 0, 1)` per tick (main thread compares against `lastSeq` + `lastProgressMs` — no Int32 timestamp overflow).
-  - `[1] ACTIVE_LAYER_IDX`: set to layer index before every `setup`/`beforeMove`/`update`/`cleanup` call and `-1` immediately after.
+  - `[1] ACTIVE_LAYER_IDX`: mapped via an immutable pre-dispatch table covering both active stack indices (`0..29`) and staged `sim:stage_batch` setup indices (`100..129`); set before every `setup`/`beforeMove`/`update`/`cleanup` call and `-1` immediately after.
   - `[2] ACTIVE_HOOK_CODE`: `0=none, 1=setup, 2=beforeMove, 3=update, 4=cleanup`.
   - `[3] WORKER_READY`: `0` during boot/compile, `1` once tick loop starts; 250ms stall watchdog arms **only** when `WORKER_READY === 1` (separate 3s boot timeout).
 - **Server fault handling:**
-  - Hook throws, emits `NaN`/`Infinity`, exceeds QuickJS interrupt deadline (`12ms`), or runs `> 6ms` for 3 consecutive ticks -> shell immediately quarantines that exact layer (`disable(layerId)` + `status: 'quarantined'`), emits `layer:meta_update` + room banner (*"Turn #N glitched out and was quarantined!"*).
-  - If `SimWorker` thread itself stalls `> 250ms` (or dies unexpectedly), main thread reads `ACTIVE_LAYER_IDX` from SAB, calls `worker.terminate()`, respawns a fresh `SimWorker` from the **last clean tick checkpoint mirrored on the main thread** with that exact culprit layer quarantined and shell-purged, and broadcasts `room:recovered`. Capped at `MAX_RESPAWNS = 3` within 30s (fallback to Turn 0 seed if exceeded or unattributed).
-- **Client render watchdog:**
-  - Main thread expects a render command-list reply from the sandboxed iframe's Render Worker within `250ms`. If it stalls or throws, main thread records the offending layer ID, terminates/recreates the Render Worker without reloading the page, disables that layer's client renderer, sends `layer:client_error { layerId, version, message }`, and continues rendering base world + healthy layers at 60fps.
+  - Hook throws, emits `NaN`/`Infinity`, exceeds QuickJS `50ms` single-call interrupt, or runs `> 6ms` for 3 consecutive ticks (or triggers a 3-tick total stack overrun `> 20ms`, quarantining the slowest layer) -> shell immediately quarantines that exact layer (`disable(layerId)` + `status: 'quarantined'`), emits `layer:meta_update` + room banner (*"Turn #N glitched out and was quarantined!"*).
+  - If `SimWorker` thread stalls `> 250ms` (or dies unexpectedly), main thread reads `ACTIVE_LAYER_IDX` from SAB:
+    - If index is in the staged batch range (`100..129`), aborts uncommitted staging and respawns `SimWorker` from the last clean tick checkpoint without mutating the committed stack (sending `sim:batch_failed`).
+    - Otherwise, respawns `SimWorker` from the **last clean tick checkpoint mirrored on the main thread** with that exact culprit layer quarantined and shell-purged, and broadcasts `room:recovered`. Capped at `MAX_RESPAWNS = 3` within 30s (fallback to Turn 0 seed if exceeded or unattributed).
+- **Client render watchdog & attribution:**
+  - Inside the sandboxed iframe, the Render Worker posts lightweight `{ type: 'layer_start', frameId, phase: 'import' | 'render', layerId, version }` before each layer's import/render and `{ type: 'layer_end', ... }` after.
+  - Main thread arms the `250ms` render stall timer **only** after imports settle and pauses it when `document.hidden === true`. If a frame stalls or throws, main thread attributes the exact `layerId`/`version` from the last `layer_start` (falling back to base rendering with bounded retries if unattributed), terminates/recreates the Render Worker without reloading the page, disables that layer's client renderer, and sends `layer:client_error { layerId, version, message }`. Server logs client render errors and, if `>= 50%` of connected clients report the same `(layerId, version)` error, quarantines that layer's renderer across the room via `layer:meta_update`.
 
 ## 12. Canonical Wire Protocol (WebSocket JSON)
 
-HTTP WebSocket `upgrade` enforces strict `Origin` allowlist (fail-closed against CSWSH), binds `127.0.0.1` by default (`CHAOS_HOST` override), enforces `maxPayload: 512 * 1024`, per-IP rate limits on room create/join/prompt, and strict `Number.isFinite` + range validation on all numeric inputs (`aimX`, `aimY`, `seq`).
+HTTP WebSocket `upgrade` enforces strict `Origin` allowlist (fail-closed against CSWSH; defaults to localhost/Vite dev origins, configurable via `CHAOS_ALLOWED_ORIGINS`), binds `127.0.0.1` by default (`CHAOS_HOST=0.0.0.0` opt-in for LAN/tunnel play, lobby displays reachable share URL), enforces `maxPayload: 512 * 1024`, per-IP rate limits on room create/join/prompt, and strict `Number.isFinite` + range validation on all numeric inputs (`aimX`, `aimY`, `seq`).
 
 **Client -> Server:**
 - `room:create` `{ playerName, seed, mode, revealMode }`
@@ -417,6 +429,7 @@ HTTP WebSocket `upgrade` enforces strict `Origin` allowlist (fail-closed against
 - `turn:rejected` `{ reason }` *(private to author)*
 - `turn:fizzled` `{ attemptId, layerId?, reason }` *(private to author)*
 - `layer:bundle` `{ stackRevision, layerId, version, order, authorId, authorName, title, enabled, status, revealed, prompt?, clientCode }`
+- `layer:manifest` `{ stackRevision, timelineEpoch, effectiveTick, layers: Array<{ layerId, version, order, enabled, status, revealed }>, dropFlash? }` *(reliable ordered revision manifest)*
 - `layer:meta_update` `{ stackRevision, layerId, enabled, status, revealed, prompt?, title?, summary? }`
 - `layer:removed` `{ stackRevision, layerId }`
 - `room:recovered` `{ stackRevision, timelineEpoch, message, quarantinedLayerId? }`
@@ -438,16 +451,16 @@ HTTP WebSocket `upgrade` enforces strict `Origin` allowlist (fail-closed against
 1. **Unit Tests (Vitest):**
    - `shared`: schema caps, prompt validation, draw-op bounds, seed initializers.
    - `server/physics`: movement, horizontal-only platformer drag + coyote-time jumping, bounce/hazard surfaces, player bumps, entity TTLs, respawn/invuln timers, and events across all 3 seeds.
-   - `server/compiler`: pre- and post-`esbuild` `acorn` AST guards reject Unicode-escaped globals (`win\u0064ow`), `constructor`/`__proto__` access, mutable top-level `let`, `async` hooks, literal `player.name`/`player.id` targeting (allowing `entity.ownerId === player.id`); `clientCode` strips `meta`, server hooks, and comments.
-   - `server/sandbox`: QuickJS-WASM blocks `api.spawn['constr'+'uctor']('return process')()` escape, enforces 32 MB memory limit against allocation bombs, interrupts `while(true)`, and discards direct writes to protected shell fields (`p.score = 1e9`, `p.hp = 0`) + `NaN` poisoning.
-   - `server/preflight`: valid layer passes (including `renderBg`/`render` via `CtxRecorder` <= 1,000 ops); syntax error, runtime throw, `api.spawn()` cap overflow, baseline-diff idle kill & idle `>3` score spike, render op overflow, and infinite loop (`<500ms`) all fail; auto-repair recovers on retry #2; Chaos Code wave stacking (`A` spawns resource -> `B` mutates & fails -> `C` sees intact `A`, uncontaminated).
-   - `server/fairness`: nonce-delimited `<player_prompt>` escaping (`</player_prompt>` breakout neutralized); pre-screen catches overrides; player names/IDs verified absent from LLM prompts; comment stripping on prior layer source; `cli` adapter verifies `shell: false`, `stdin` prompt, and tool-lockdown flags.
-   - `server/watchdog`: older Layer 2 action-triggered infinite loop beneath healthy Layer 4 quarantines **Layer 2** via SAB `ACTIVE_LAYER_IDX` and restores cleanly; respawn cap falls back to seed on repeated failure.
+   - `server/compiler`: pre- and post-`esbuild` scope-aware `acorn` AST guards reject Unicode-escaped globals (`win\u0064ow`), `constructor`/`__proto__` access, mutable top-level `let`, `async` hooks, literal `player.name`/`player.id` targeting (allowing `entity.ownerId === player.id` and ordinary locals like `const top = y - r`); dynamic virtual entries compile update-only, render-only, and empty layers cleanly; `clientCode` strips `meta`, server hooks, and comments; CJS `serverCode` compiles cleanly without tripping `.prototype` checks.
+   - `server/sandbox`: QuickJS-WASM blocks `api.spawn['constr'+'uctor']('return process')()` escape, enforces 32 MB memory limit against allocation bombs, interrupts `while(true)`, strips `"__proto__"` keys, and discards direct writes to protected shell fields (`p.score = 1e9`, `p.hp = 0`) + `NaN` poisoning.
+   - `server/preflight`: valid layer passes (including `renderBg`/`render` via `CtxRecorder` <= 1,000 ops on `renderTestCode`); syntax error, runtime throw, `api.spawn()` cap overflow (`>150`), aligned baseline-diff idle kill / `>25` idle damage / `>3` idle score (with timed existing hazard & prior gravity modifier proving no false blame!), wire-packet `>32 KB` overflow, render op overflow, and infinite loop (`<500ms`) all fail; auto-repair recovers on retry #2; Chaos Code wave stacking (`A` spawns resource -> `B` mutates & fails -> `C` sees intact `A`, uncontaminated); 30-layer stack benchmark verifies total tick `<20ms`.
+   - `server/fairness`: nonce-delimited `<player_prompt>` escaping (`</player_prompt>` breakout neutralized); pre-screen catches overrides; player names/IDs verified absent from LLM prompts; comment stripping on prior layer source; `cli` adapter verifies `shell: false`, `stdin` prompt, and tool/rules/context lockdown flags.
+   - `server/watchdog`: older Layer 2 action-triggered infinite loop beneath healthy Layer 4 quarantines **Layer 2** via SAB `ACTIVE_LAYER_IDX` and restores cleanly; stalled second `setup()` during `sim:stage_batch` aborts uncommitted staging without corrupting live stack; respawn cap falls back to seed on repeated failure.
    - `server/mock`: all 10 `MockGenerator` layers pass Gate 1 + Gate 2 cleanly.
 2. **Integration Tests (Vitest + real WS server):**
-   - **Exquisite Corpse:** join -> Secret Drop (`revealed: false`, masked `title`, stripped `clientCode`) -> lockstep swap -> toggle off/on (`cleanup` + `setup` without duplication) -> reveal -> Undo across join/leave roster change -> Reset Round (no entity duplication) -> Export/Import `.patchwork.json` (valid succeeds, unsafe fails leaving live room intact).
-   - **Chaos Code:** simultaneous wave -> parallel compile + sequential stacking -> atomic wave drop -> Undo removes entire K-layer wave atomically -> all-fizzled wave returns cleanly to `wave_plotting`.
-   - **State-machine & resilience:** delayed generation result after Skip/Import is discarded by `turnId`/`stackRevision`; second live `setup()` failing at capacity aborts batch cleanly; reconnect with `reconnectToken` preserves identity/score/host across refresh (and same-name players don't collide); host departure migrates `hostId` after 10s grace; cross-origin WS upgrade rejected; `NaN` input rejected.
-   - **Client swap & render hang:** reversed async import completion, retry version override, removal mid-load, and simulated render infinite loop terminated cleanly by Render Worker watchdog while shell stays responsive.
+   - **Exquisite Corpse:** join -> Secret Drop (`revealed: false`, masked `title`, stripped `clientCode`) -> lockstep swap -> toggle off/on (`cleanup` + `setup` without duplication) -> reveal -> Undo during 15s reconnect grace & across join/leave roster change -> Reset Round (no entity duplication) -> Export/Import `.patchwork.json` (valid succeeds & clears Undo; Import then Undo is a no-op; unsafe fails leaving live room intact; 30-layer full stack including disabled entries triggers `cap_reached`).
+   - **Chaos Code:** simultaneous wave -> parallel compile + sequential stacking -> atomic wave drop via `layer:manifest` -> Undo removes entire K-layer wave atomically -> all-fizzled wave returns cleanly to `wave_plotting`; partial-survivor commit at 60s deadline.
+   - **State-machine & resilience:** Skip before `committing` discards late result; Skip after `committing` dispatch is rejected until ack; second live `setup()` failing at capacity aborts batch cleanly (`sim:batch_failed`); slow/paused socket (`bufferedAmount > 64 KB`) still receives missed static surface updates & Undo keyframe; reconnect with `reconnectToken` at 4s preserves host & at 12s (post-10s migration) preserves seat/score without stealing `hostId`; same-name players don't collide; empty room pauses & expires after 60s; cross-origin WS upgrade rejected; `NaN` input rejected.
+   - **Client swap & render hang:** reversed async import completion, retry version override, removal mid-load, and hung middle renderer attributed via `layer_start` marker & terminated cleanly by Render Worker watchdog while shell stays responsive.
 3. **Browser E2E Smoke Test (`agent-browser`):**
    - Launch server (`CHAOS_PROVIDER=mock`) + Vite client, open two browser tabs in the same room, stamp `window.__noReloadToken`, run both a Secret Drop turn and a Chaos Code wave, verify `window.__noReloadToken` persists (zero reload), canvas mutates via null-origin sandboxed renderer, Secret Drop -> Reveal UI updates cleanly, refresh tab reclaims player via `reconnectToken`, and zero console/page errors occur.
