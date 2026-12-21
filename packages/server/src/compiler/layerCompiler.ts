@@ -2,6 +2,7 @@ import esbuild from 'esbuild';
 import { CAPS, type LayerMeta } from '@patchwork/shared';
 import {
   LayerCompileError,
+  extractClientSource,
   runPostBundleGuard,
   runPreBundleGuard,
   type HookName,
@@ -125,10 +126,11 @@ export async function compileLayerSource(source: string): Promise<CompiledLayer>
 
   const serverEntry = buildVirtualEntry(SERVER_HOOKS, presentExports);
   const clientEntry = buildVirtualEntry(CLIENT_HOOKS, presentExports);
+  const clientSource = extractClientSource(source);
 
   const [serverEsm, clientCode] = await Promise.all([
     bundleEsm(serverEntry, source, 'neutral', 'server'),
-    bundleEsm(clientEntry, source, 'browser', 'client'),
+    bundleEsm(clientEntry, clientSource, 'browser', 'client'),
   ]);
 
   // Run scope-aware AST validation on ESM bundles BEFORE CJS conversion

@@ -116,9 +116,82 @@ function sanitizePlainText(text: string, maxLen: number): string {
   return text.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, maxLen);
 }
 
+function validateStaticMetaObject(metaInit: AnyNode | null): LayerMeta {
+  if (!metaInit || metaInit.type !== 'ObjectExpression') {
+    throw new LayerCompileError('Exported meta must be a static object literal.');
+  }
+
+  let title = 'Untitled Mutation';
+  let summary = '';
+  const tags: string[] = [];
+
+  for (const prop of metaInit.properties as AnyNode[]) {
+    if (
+      prop.type !== 'Property' ||
+      prop.computed ||
+      prop.method ||
+      prop.shorthand ||
+      prop.kind !== 'init'
+    ) {
+      throw new LayerCompileError('Exported meta must contain only static literal properties.');
+    }
+    const key = prop.key as AnyNode;
+    const keyName =
+      key.type === 'Identifier'
+        ? (key.name as string)
+        : key.type === 'Literal' && typeof key.value === 'string'
+          ? key.value
+          : null;
+    if (!keyName || (keyName !== 'title' && keyName !== 'summary' && keyName !== 'tags')) {
+      throw new LayerCompileError(
+        `Exported meta contains unsupported property '${keyName ?? 'unknown'}'.`,
+      );
+    }
+
+    if (keyName === 'title') {
+      const val = evalConstString(prop.value as AnyNode);
+      if (val === null) {
+        throw new LayerCompileError('meta.title must be a static string literal.');
+      }
+      const cleaned = sanitizePlainText(val, 60);
+      if (cleaned.length > 0) title = cleaned;
+    } else if (keyName === 'summary') {
+      const val = evalConstString(prop.value as AnyNode);
+      if (val === null) {
+        throw new LayerCompileError('meta.summary must be a static string literal.');
+      }
+      summary = sanitizePlainText(val, 160);
+    } else {
+      const arr = prop.value as AnyNode;
+      if (arr.type !== 'ArrayExpression') {
+        throw new LayerCompileError('meta.tags must be a static array of string literals.');
+      }
+      for (const el of arr.elements as Array<AnyNode | null>) {
+        if (!el || el.type === 'SpreadElement') {
+          throw new LayerCompileError('meta.tags must contain only static string literals.');
+        }
+        const val = evalConstString(el);
+        if (val !== null) {
+          if (tags.length < 10) {
+            const cleaned = sanitizePlainText(val, 24);
+            if (cleaned.length > 0) tags.push(cleaned);
+          }
+          continue;
+        }
+        if (el.type !== 'Literal') {
+          throw new LayerCompileError('meta.tags must contain only static string literals.');
+        }
+      }
+    }
+  }
+
+  return { title, summary, tags };
+}
+
 function extractMetaFromAst(ast: AnyNode): LayerMeta {
   const defaultMeta: LayerMeta = { title: 'Untitled Mutation', summary: '', tags: [] };
   const body = ast.body as AnyNode[];
+  let metaExported = false;
   let metaInit: AnyNode | null = null;
 
   for (const stmt of body) {
@@ -127,16 +200,16 @@ function extractMetaFromAst(ast: AnyNode): LayerMeta {
       if (decl.type === 'VariableDeclaration') {
         for (const d of decl.declarations as AnyNode[]) {
           const id = d.id as AnyNode;
-          if (id.type === 'Identifier' && id.name === 'meta' && d.init) {
-            metaInit = d.init as AnyNode;
+          if (id.type === 'Identifier' && id.name === 'meta') {
+            metaExported = true;
+            metaInit = (d.init as AnyNode | null) ?? null;
           }
         }
       }
     }
   }
 
-  if (!metaInit) {
-    // Also support: const meta = { ... }; export { meta };
+  if (!metaExported) {
     let exportedLocal: string | null = null;
     for (const stmt of body) {
       if (stmt.type === 'ExportNamedDeclaration' && !stmt.declaration && stmt.specifiers) {
@@ -144,6 +217,7 @@ function extractMetaFromAst(ast: AnyNode): LayerMeta {
           const exp = spec.exported as AnyNode;
           const loc = spec.local as AnyNode;
           if (exp.type === 'Identifier' && exp.name === 'meta' && loc.type === 'Identifier') {
+            metaExported = true;
             exportedLocal = loc.name as string;
           }
         }
@@ -154,8 +228,8 @@ function extractMetaFromAst(ast: AnyNode): LayerMeta {
         if (stmt.type === 'VariableDeclaration') {
           for (const d of stmt.declarations as AnyNode[]) {
             const id = d.id as AnyNode;
-            if (id.type === 'Identifier' && id.name === exportedLocal && d.init) {
-              metaInit = d.init as AnyNode;
+            if (id.type === 'Identifier' && id.name === exportedLocal) {
+              metaInit = (d.init as AnyNode | null) ?? null;
             }
           }
         }
@@ -163,45 +237,8 @@ function extractMetaFromAst(ast: AnyNode): LayerMeta {
     }
   }
 
-  if (!metaInit || metaInit.type !== 'ObjectExpression') return defaultMeta;
-
-  let title = defaultMeta.title;
-  let summary = '';
-  const tags: string[] = [];
-
-  for (const prop of metaInit.properties as AnyNode[]) {
-    if (prop.type !== 'Property' || prop.computed) continue;
-    const key = prop.key as AnyNode;
-    const keyName =
-      key.type === 'Identifier'
-        ? (key.name as string)
-        : key.type === 'Literal' && typeof key.value === 'string'
-          ? key.value
-          : null;
-    if (!keyName) continue;
-
-    if (keyName === 'title') {
-      const val = evalConstString(prop.value as AnyNode);
-      if (val !== null) {
-        const cleaned = sanitizePlainText(val, 60);
-        if (cleaned.length > 0) title = cleaned;
-      }
-    } else if (keyName === 'summary') {
-      const val = evalConstString(prop.value as AnyNode);
-      if (val !== null) summary = sanitizePlainText(val, 160);
-    } else if (keyName === 'tags' && (prop.value as AnyNode).type === 'ArrayExpression') {
-      for (const el of (prop.value as AnyNode).elements as Array<AnyNode | null>) {
-        if (tags.length >= 10) break;
-        const val = evalConstString(el);
-        if (val !== null) {
-          const cleaned = sanitizePlainText(val, 24);
-          if (cleaned.length > 0) tags.push(cleaned);
-        }
-      }
-    }
-  }
-
-  return { title, summary, tags };
+  if (!metaExported) return defaultMeta;
+  return validateStaticMetaObject(metaInit);
 }
 
 function getMemberPropertyName(node: AnyNode): string | null {
@@ -522,10 +559,21 @@ interface Scope {
   bindings: Set<string>;
   immutableBindings: Set<string>;
   isFunction: boolean;
+  allowThis: boolean;
 }
 
-function createScope(parent: Scope | null, isFunction: boolean): Scope {
-  return { parent, bindings: new Set<string>(), immutableBindings: new Set<string>(), isFunction };
+function createScope(
+  parent: Scope | null,
+  isFunction: boolean,
+  allowThis = parent?.allowThis ?? false,
+): Scope {
+  return {
+    parent,
+    bindings: new Set<string>(),
+    immutableBindings: new Set<string>(),
+    isFunction,
+    allowThis,
+  };
 }
 
 function isTopLevelImmutableBinding(scope: Scope, name: string): boolean {
@@ -735,14 +783,14 @@ function checkNode(node: AnyNode | null | undefined, scope: Scope, label: string
     case 'FunctionDeclaration':
     case 'FunctionExpression':
     case 'ArrowFunctionExpression': {
-      const fnScope = createScope(scope, true);
+      const nextAllowThis = node.type === 'ArrowFunctionExpression' ? scope.allowThis : false;
+      const fnScope = createScope(scope, true, nextAllowThis);
       if (node.type === 'FunctionExpression' && node.id && (node.id as AnyNode).type === 'Identifier') {
         fnScope.bindings.add((node.id as AnyNode).name as string);
       }
       for (const param of node.params as AnyNode[]) {
         collectPatternBindings(param, fnScope.bindings);
       }
-      // Check parameter default values & computed keys in fnScope
       for (const param of node.params as AnyNode[]) {
         checkPatternExpressions(param, fnScope, label);
       }
@@ -849,6 +897,13 @@ function checkNode(node: AnyNode | null | undefined, scope: Scope, label: string
     case 'DebuggerStatement':
       throw new LayerCompileError(`[${label}] debugger statements are forbidden.`);
 
+    case 'ThisExpression': {
+      if (!scope.allowThis) {
+        throw new LayerCompileError(`[${label}] 'this' is forbidden outside class bodies.`);
+      }
+      return;
+    }
+
     case 'Identifier': {
       const name = node.name as string;
       if (FORBIDDEN_GLOBALS.has(name) && !isBound(scope, name)) {
@@ -874,8 +929,10 @@ function checkNode(node: AnyNode | null | undefined, scope: Scope, label: string
       return;
     }
 
-    case 'CallExpression': {
-      const callee = node.callee as AnyNode;
+    case 'CallExpression':
+    case 'NewExpression': {
+      let callee = node.callee as AnyNode;
+      while (callee.type === 'ChainExpression') callee = callee.expression as AnyNode;
       if (callee.type === 'MemberExpression' && callee.computed) {
         const prop = callee.property as AnyNode;
         if (!isNumericLiteral(prop)) {
@@ -884,10 +941,26 @@ function checkNode(node: AnyNode | null | undefined, scope: Scope, label: string
           );
         }
       }
-      checkNode(callee, scope, label);
+      checkNode(node.callee as AnyNode, scope, label);
       for (const arg of node.arguments as AnyNode[]) {
         checkNode(arg, scope, label);
       }
+      return;
+    }
+
+    case 'TaggedTemplateExpression': {
+      let tag = node.tag as AnyNode;
+      while (tag.type === 'ChainExpression') tag = tag.expression as AnyNode;
+      if (tag.type === 'MemberExpression' && tag.computed) {
+        const prop = tag.property as AnyNode;
+        if (!isNumericLiteral(prop)) {
+          throw new LayerCompileError(
+            `[${label}] Dynamic computed tagged template call is forbidden.`,
+          );
+        }
+      }
+      checkNode(node.tag as AnyNode, scope, label);
+      checkNode(node.quasi as AnyNode, scope, label);
       return;
     }
 
@@ -980,7 +1053,27 @@ function checkNode(node: AnyNode | null | undefined, scope: Scope, label: string
         }
         checkNode(node.key as AnyNode, scope, label);
       }
-      checkNode(node.value as AnyNode | null, scope, label);
+      const val = node.value as AnyNode | null;
+      if (val) {
+        if (node.type === 'MethodDefinition' && val.type === 'FunctionExpression') {
+          const methodScope = createScope(scope, true, true);
+          for (const param of val.params as AnyNode[]) {
+            collectPatternBindings(param, methodScope.bindings);
+          }
+          for (const param of val.params as AnyNode[]) {
+            checkPatternExpressions(param, methodScope, label);
+          }
+          const body = val.body as AnyNode;
+          for (const stmt of body.body as AnyNode[]) {
+            hoistDeclarations(stmt, methodScope, methodScope);
+          }
+          for (const stmt of body.body as AnyNode[]) {
+            checkNode(stmt, methodScope, label);
+          }
+        } else {
+          checkNode(val, createScope(scope, false, true), label);
+        }
+      }
       return;
     }
 
@@ -1124,5 +1217,135 @@ export function runPostBundleGuard(esmCode: string, label: string): void {
   } catch (err) {
     throw new LayerCompileError(`[${label}] Post-bundle parse error: ${(err as Error).message}`);
   }
-  checkNode(ast, createScope(null, true), label);
+  checkNode(ast, createScope(null, true, false), label);
+}
+
+function collectReferencedIds(node: unknown, out: Set<string>): void {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    for (const item of node) collectReferencedIds(item, out);
+    return;
+  }
+  const n = node as AnyNode;
+  if (typeof n.type !== 'string') return;
+  if (n.type === 'Identifier') {
+    out.add(n.name as string);
+    return;
+  }
+  if (n.type === 'MemberExpression') {
+    collectReferencedIds(n.object, out);
+    if (n.computed) collectReferencedIds(n.property, out);
+    return;
+  }
+  if (n.type === 'Property') {
+    if (n.computed) collectReferencedIds(n.key, out);
+    collectReferencedIds(n.value, out);
+    return;
+  }
+  for (const key of Object.keys(n)) {
+    if (key === 'loc' || key === 'start' || key === 'end' || key === 'type') continue;
+    const child = n[key];
+    if (child && typeof child === 'object') collectReferencedIds(child, out);
+  }
+}
+
+export function extractClientSource(source: string): string {
+  const ast = acorn.parse(source, {
+    ecmaVersion: 2022,
+    sourceType: 'module',
+  }) as unknown as AnyNode;
+
+  interface DeclUnit {
+    index: number;
+    names: Set<string>;
+    snippet: string;
+    refs: Set<string>;
+  }
+
+  const units: DeclUnit[] = [];
+  const nameToUnit = new Map<string, DeclUnit>();
+  const clientExports: Array<{ local: string; exported: 'render' | 'renderBg' }> = [];
+
+  const registerUnit = (node: AnyNode, names: Set<string>, snippet: string): void => {
+    const refs = new Set<string>();
+    collectReferencedIds(node, refs);
+    const unit: DeclUnit = { index: units.length, names, snippet, refs };
+    units.push(unit);
+    for (const name of names) nameToUnit.set(name, unit);
+  };
+
+  for (const stmt of ast.body as AnyNode[]) {
+    const decl =
+      stmt.type === 'ExportNamedDeclaration' && stmt.declaration
+        ? (stmt.declaration as AnyNode)
+        : stmt;
+
+    if (stmt.type === 'ExportNamedDeclaration' && !stmt.declaration && stmt.specifiers) {
+      for (const spec of stmt.specifiers as AnyNode[]) {
+        const exp = spec.exported as AnyNode;
+        const loc = spec.local as AnyNode;
+        if (
+          exp.type === 'Identifier' &&
+          loc.type === 'Identifier' &&
+          (exp.name === 'render' || exp.name === 'renderBg')
+        ) {
+          clientExports.push({ local: loc.name as string, exported: exp.name });
+        }
+      }
+      continue;
+    }
+
+    if (decl.type === 'FunctionDeclaration' || decl.type === 'ClassDeclaration') {
+      const id = decl.id as AnyNode | null;
+      if (!id || id.type !== 'Identifier') continue;
+      const name = id.name as string;
+      registerUnit(decl, new Set([name]), source.slice(decl.start as number, decl.end as number));
+      if (stmt.type === 'ExportNamedDeclaration' && (name === 'render' || name === 'renderBg')) {
+        clientExports.push({ local: name, exported: name });
+      }
+    } else if (decl.type === 'VariableDeclaration') {
+      for (const d of decl.declarations as AnyNode[]) {
+        const names = new Set<string>();
+        collectPatternBindings(d.id as AnyNode, names);
+        if (names.size === 0) continue;
+        registerUnit(d, names, `const ${source.slice(d.start as number, d.end as number)};`);
+        if (stmt.type === 'ExportNamedDeclaration') {
+          for (const name of names) {
+            if (name === 'render' || name === 'renderBg') {
+              clientExports.push({ local: name, exported: name });
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (clientExports.length === 0) return 'export {};\n';
+
+  const reachable = new Set<DeclUnit>();
+  const queue: DeclUnit[] = [];
+  for (const exp of clientExports) {
+    const unit = nameToUnit.get(exp.local);
+    if (unit && !reachable.has(unit)) {
+      reachable.add(unit);
+      queue.push(unit);
+    }
+  }
+
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    for (const ref of cur.refs) {
+      const target = nameToUnit.get(ref);
+      if (target && !reachable.has(target)) {
+        reachable.add(target);
+        queue.push(target);
+      }
+    }
+  }
+
+  const ordered = [...reachable].sort((a, b) => a.index - b.index);
+  const exportSpecs = clientExports.map((e) =>
+    e.local === e.exported ? e.exported : `${e.local} as ${e.exported}`,
+  );
+  return `${ordered.map((u) => u.snippet).join('\n')}\nexport { ${exportSpecs.join(', ')} };\n`;
 }

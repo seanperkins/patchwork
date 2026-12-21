@@ -111,15 +111,20 @@ export function sanitizePlayerInput(raw: unknown): PlayerInput | null {
   };
 }
 
-export function stripProtoKeys<T>(val: T): T {
+const MAX_STRIP_DEPTH = 64;
+
+export function stripProtoKeys<T>(val: T, depth = 0): T {
+  if (depth > MAX_STRIP_DEPTH) {
+    throw new RangeError(`Object nesting exceeds maximum depth (${MAX_STRIP_DEPTH}).`);
+  }
   if (val === null || typeof val !== 'object') return val;
   if (Array.isArray(val)) {
-    return val.map((item) => stripProtoKeys(item)) as unknown as T;
+    return val.map((item) => stripProtoKeys(item, depth + 1)) as unknown as T;
   }
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(val as Record<string, unknown>)) {
     if (DANGEROUS_KEYS.has(key)) continue;
-    out[key] = stripProtoKeys((val as Record<string, unknown>)[key]);
+    out[key] = stripProtoKeys((val as Record<string, unknown>)[key], depth + 1);
   }
   return out as T;
 }

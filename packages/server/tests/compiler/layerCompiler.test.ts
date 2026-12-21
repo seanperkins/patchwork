@@ -198,6 +198,19 @@ describe('compileLayerSource — rejections', () => {
     ['worker addEventListener in render', `export function render(){ addEventListener('message', () => {}); }`],
     ['worker close in render', `export function render(){ close(); }`],
     ['worker importScripts in render', `export function render(){ importScripts('x.js'); }`],
+    ['assignment destructuring constructor', `export function update(w, dt, i, api){ let C; ({ constructor: C } = api.spawn); return C; }`],
+    ['for-of destructuring constructor', `export function update(arr){ for (const { constructor: C } of arr) { return C; } }`],
+    ['catch destructuring constructor', `export function update(){ try { throw () => 0; } catch ({ constructor: C }) { return C; } }`],
+    ['destructuring __proto__', `export function update(){ const { __proto__: P } = {}; P.polluted = 1; }`],
+    ['bare this in function', `function g() { return this; } export function update() { return g(); }`],
+    ['bare this in arrow', `export function update() { return (() => this)(); }`],
+    ['optional-chained computed call', `export function update(w, dt, i, api){ const k = 'spawn'; return (api.spawn?.[k])(); }`],
+    ['new computed member expression', `export function update(w, dt, i, api){ const k = 'spawn'; return new api.spawn[k](); }`],
+    ['tagged template computed call', `export function update(w, dt, i, api){ const k = 'spawn'; return api.spawn[k]\`x\`; }`],
+    ['two-hop async alias re-export', `const a = async () => 1; const u = a; export { u as update };`],
+    ['non-literal Object.freeze meta', `export const meta = Object.freeze({ title: "SECRET", tags: [] }); export function render() {}`],
+    ['computed meta title', `export const meta = { title: ["SEC", "RET"].join(""), tags: [] }; export function render() {}`],
+    ['unsupported meta property', `export const meta = { title: "Ok", authorNote: "SECRET" }; export function render() {}`],
   ];
 
   for (const [label, src] of rejectedCases) {
@@ -207,25 +220,54 @@ describe('compileLayerSource — rejections', () => {
   }
 });
 
-describe('compileLayerSource — strict mode and sync aliases', () => {
-  it('emits strict-mode CJS serverCode so bare function this is undefined', async () => {
+describe('compileLayerSource — strict mode, secret stripping, and sync aliases', () => {
+  it('emits strict-mode CJS prologue for serverCode and renderTestCode', async () => {
     const compiled = await compileLayerSource(`
       export function update() {
-        return (function () { return this; })();
+        return 42;
       }
+      export function render() {}
     `);
     expect(compiled.serverCode.trimStart().startsWith('"use strict";')).toBe(true);
-    const mod = { exports: {} as { update?: () => unknown } };
+    expect(compiled.renderTestCode.trimStart().startsWith('"use strict";')).toBe(true);
+    const mod = { exports: {} as { update?: () => number } };
     const run = new Function('exports', 'module', compiled.serverCode);
     run(mod.exports, mod);
-    expect(mod.exports.update?.()).toBeUndefined();
+    expect(mod.exports.update?.()).toBe(42);
   });
 
-  it('allows hoisted sync function re-exports and local var inside hooks', async () => {
+  it('strips server-only declarations (including impure Object.freeze) from clientCode', async () => {
+    const compiled = await compileLayerSource(`
+      export const meta = { title: "SECRET_TITLE", summary: "SECRET_SUMMARY", tags: ["secret"] };
+      const CFG = Object.freeze({ trap: "SECRET_TRAP" });
+      const PALETTE = { main: "#0ff" };
+      export function update(w, dt, i, api) {
+        api.state.x = CFG.trap;
+      }
+      export function render(ctx) {
+        helper(ctx);
+      }
+      function helper(ctx) {
+        ctx.fillStyle = PALETTE.main;
+      }
+    `);
+    expect(compiled.clientCode).not.toContain('SECRET_TITLE');
+    expect(compiled.clientCode).not.toContain('SECRET_SUMMARY');
+    expect(compiled.clientCode).not.toContain('SECRET_TRAP');
+    expect(compiled.clientCode).not.toContain('CFG');
+    expect(compiled.clientCode).toContain('#0ff');
+    expect(compiled.clientCode).toContain('helper');
+  });
+
+  it('allows hoisted sync function re-exports, class this, and local var inside hooks', async () => {
     const compiled = await compileLayerSource(`
       export { helper as update };
+      class Counter {
+        constructor(v) { this.v = v; }
+        get() { return this.v; }
+      }
       function helper() {
-        var local = 1;
+        var local = new Counter(1).get();
         return local;
       }
     `);

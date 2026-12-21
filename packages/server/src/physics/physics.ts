@@ -15,6 +15,8 @@ import {
 } from '@patchwork/shared';
 import { getSeedSpawnPoint } from './seeds.js';
 
+const MAX_GRAVITY = 3000;
+const MAX_UPWARD_SPEED = 1200;
 const ARENA_ACCEL = 2200;
 const ARENA_DASH_IMPULSE = 680;
 const PLATFORM_ACCEL = 2600;
@@ -53,7 +55,7 @@ function computeEffectiveArena(world: World, shellState: ShellSimState): Effecti
 
   for (const mod of Object.values(shellState.layerMods.arenaMods)) {
     if (typeof mod.gravity === 'number' && Number.isFinite(mod.gravity)) {
-      gravity = mod.gravity;
+      gravity = clamp(mod.gravity, -MAX_GRAVITY, MAX_GRAVITY);
     }
     if (typeof mod.drag === 'number' && Number.isFinite(mod.drag)) {
       drag = clamp(mod.drag, 0, 1);
@@ -100,10 +102,10 @@ function applyBoundsToBody(
   let hitBottom = false;
 
   if (bounds === 'wrap') {
-    if (body.x < -halfW) body.x += width + halfW * 2;
-    else if (body.x > width + halfW) body.x -= width + halfW * 2;
-    if (body.y < -halfH) body.y += height + halfH * 2;
-    else if (body.y > height + halfH) body.y -= height + halfH * 2;
+    const spanX = width + halfW * 2;
+    const spanY = height + halfH * 2;
+    body.x = ((((body.x + halfW) % spanX) + spanX) % spanX) - halfW;
+    body.y = ((((body.y + halfH) % spanY) + spanY) % spanY) - halfH;
     return hitBottom;
   }
 
@@ -413,8 +415,8 @@ export function stepBasePhysics(
     p.vx *= effArena.drag;
     if (applyVerticalDrag) {
       p.vy *= effArena.drag;
-    } else if (effArena.gravity > 0 && p.vy > MAX_FALL_SPEED) {
-      p.vy = MAX_FALL_SPEED;
+    } else {
+      p.vy = clamp(p.vy, -MAX_UPWARD_SPEED, MAX_FALL_SPEED);
     }
 
     p.x += p.vx * dt;

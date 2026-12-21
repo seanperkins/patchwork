@@ -297,4 +297,10 @@ describe('stripProtoKeys', () => {
     expect(stripProtoKeys('hi')).toBe('hi');
     expect(stripProtoKeys(true)).toBe(true);
   });
+
+  it('throws RangeError on deeply nested arrays beyond max depth', () => {
+    let deep: unknown = 1;
+    for (let i = 0; i < 2000; i++) deep = [deep];
+    expect(() => stripProtoKeys(deep)).toThrow(RangeError);
+  });
 });

@@ -358,4 +358,17 @@ describe('stepBasePhysics — toybox, hazard, respawn, and layerMods', () => {
     expect(stay).toBeDefined();
     expect(stay!.x).toBeGreaterThan(100);
   });
+
+  it('clamps extreme gravity and vertical speed and wraps cleanly across multiple arena spans', () => {
+    const { world, shellState } = createSeedWorld('arena', [twoPlayers[0]]);
+    const p1 = world.players.p1;
+    shellState.layerMods.arenaMods['grav'] = { gravity: -1e308, bounds: 'wrap' };
+    for (let i = 0; i < 300; i++) {
+      stepBasePhysics(world, shellState, { p1: neutralInput() }, DT, vi.fn());
+    }
+    expect(Number.isFinite(p1.y)).toBe(true);
+    expect(Number.isFinite(p1.vy)).toBe(true);
+    expect(p1.y).toBeGreaterThanOrEqual(-p1.r);
+    expect(p1.y).toBeLessThanOrEqual(world.arena.height + p1.r);
+  });
 });
