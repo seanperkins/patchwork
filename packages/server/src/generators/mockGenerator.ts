@@ -124,7 +124,7 @@ export function update(world, dt, inputs, api) {
   const prev = s.prev || {};
   const next = {};
   for (const p of Object.values(world.players)) {
-    next[p.id] = p.y;
+    if (p.alive) next[p.id] = p.y;
     const was = prev[p.id];
     if (!p.alive || was === undefined) continue;
     for (let i = 0; i < LANES.length; i++) {
@@ -423,12 +423,15 @@ export function update(world, dt, inputs, api) {
     if (!p.alive) continue;
     const dx = cx - p.x;
     const dy = cy - p.y;
-    const d = Math.hypot(dx, dy) || 1;
+    const d = Math.hypot(dx, dy);
     if (d < p.r + 30) {
-      p.vx = (-dx / d) * 650;
-      p.vy = (-dy / d) * 650;
-      p.x = cx - (dx / d) * 70;
-      p.y = cy - (dy / d) * 70;
+      const ang = api.random() * Math.PI * 2;
+      const ux = d > 0 ? -dx / d : Math.cos(ang);
+      const uy = d > 0 ? -dy / d : Math.sin(ang);
+      p.vx = ux * 650;
+      p.vy = uy * 650;
+      p.x = cx + ux * 70;
+      p.y = cy + uy * 70;
       api.sfx("boing");
       api.shake(6, 200);
       api.particles(cx, cy, { color: "#c77dff", count: 20, speed: 300, spread: 6.28, size: 4, life: 0.6 });
@@ -490,7 +493,7 @@ export function update(world, dt, inputs, api) {
   if (!crown) return;
   s.cool = Math.max(0, (s.cool || 0) - dt);
   let holder = s.holder ? world.players[s.holder] : undefined;
-  if (holder && !holder.alive) {
+  if (s.holder && (!holder || !holder.alive)) {
     s.holder = "";
     holder = undefined;
     s.cool = 0.6;
@@ -751,7 +754,6 @@ export function render(ctx, world, local, api) {
 
 const SIZE_SHIFT = `export const meta = { title: "Tiny/Giant Size Shift", summary: "Orange pills make you giant and slow, blue pills make you tiny and fast.", tags: ["size", "pickup"] };
 const DURATION = 8;
-const MAX_PILLS = 5;
 const RESPAWN = 4;
 const BUMP_COOLDOWN = 0.8;
 function spawnPill(world, api, grow) {
@@ -781,6 +783,7 @@ export function update(world, dt, inputs, api) {
     else spawnPill(world, api, api.random() < 0.5);
   }
   s.timers = pending;
+  const taken = {};
   for (const p of Object.values(world.players)) {
     s.bump[p.id] = Math.max(0, (s.bump[p.id] || 0) - dt);
     if (s.size[p.id]) {
@@ -793,7 +796,8 @@ export function update(world, dt, inputs, api) {
     }
     if (!p.alive) continue;
     for (const e of world.entities) {
-      if (e.kind !== "size_pill" || Math.hypot(p.x - e.x, p.y - e.y) >= p.r + e.r) continue;
+      if (e.kind !== "size_pill" || taken[e.id] || Math.hypot(p.x - e.x, p.y - e.y) >= p.r + e.r) continue;
+      taken[e.id] = true;
       const grow = e.data.grow === 1;
       s.size[p.id] = grow ? "giant" : "tiny";
       s.left[p.id] = DURATION;

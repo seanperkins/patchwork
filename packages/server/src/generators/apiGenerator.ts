@@ -80,20 +80,30 @@ function buildRequest(
   }
 }
 
-function extractText(provider: ApiProvider, json: unknown): string {
-  const data = json as Record<string, unknown>;
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null;
+}
+
+function textOf(parts: unknown): string {
+  if (!Array.isArray(parts)) return '';
+  return parts.map((p) => (isRecord(p) && typeof p.text === 'string' ? p.text : '')).join('');
+}
+
+export function extractText(provider: ApiProvider, json: unknown): string {
+  if (!isRecord(json)) return '';
   if (provider === 'anthropic') {
-    const blocks = Array.isArray(data.content) ? (data.content as Array<Record<string, unknown>>) : [];
-    return blocks.map((b) => (b.type === 'text' && typeof b.text === 'string' ? b.text : '')).join('');
+    return Array.isArray(json.content)
+      ? json.content.map((b) => (isRecord(b) && b.type === 'text' && typeof b.text === 'string' ? b.text : '')).join('')
+      : '';
   }
   if (provider === 'gemini') {
-    const candidates = Array.isArray(data.candidates) ? (data.candidates as Array<Record<string, any>>) : [];
-    const parts: Array<Record<string, unknown>> = candidates[0]?.content?.parts ?? [];
-    return parts.map((p) => (typeof p.text === 'string' ? p.text : '')).join('');
+    const first = Array.isArray(json.candidates) ? json.candidates[0] : undefined;
+    return isRecord(first) && isRecord(first.content) ? textOf(first.content.parts) : '';
   }
-  const choices = Array.isArray(data.choices) ? (data.choices as Array<Record<string, any>>) : [];
-  const content = choices[0]?.message?.content;
-  return typeof content === 'string' ? content : '';
+  const first = Array.isArray(json.choices) ? json.choices[0] : undefined;
+  return isRecord(first) && isRecord(first.message) && typeof first.message.content === 'string'
+    ? first.message.content
+    : '';
 }
 
 export class ApiGenerator implements LayerGenerator {
@@ -108,12 +118,12 @@ export class ApiGenerator implements LayerGenerator {
     if (!MODEL_PATTERN.test(opts.model)) {
       throw new Error('CHAOS_MODEL contains unsupported characters.');
     }
-    if (!opts.apiKey) {
+    if (!opts.apiKey.trim()) {
       throw new Error(`${KEY_ENV[opts.provider]} is required for the ${opts.provider} API provider.`);
     }
     this.provider = opts.provider;
     this.model = opts.model;
-    this.apiKey = opts.apiKey;
+    this.apiKey = opts.apiKey.trim();
     this.fetchImpl = opts.fetchImpl ?? ((url, init) => fetch(url, init));
     this.timeoutMs = opts.timeoutMs ?? API_ATTEMPT_TIMEOUT_MS;
     this.name = `api:${opts.provider}`;
@@ -146,16 +156,14 @@ export class ApiGenerator implements LayerGenerator {
       signal: AbortSignal.any([signal, AbortSignal.timeout(this.timeoutMs)]),
     });
     if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined);
       throw new Error(`${this.provider} API request failed with HTTP ${response.status}.`);
     }
     return parseModelOutput(extractText(this.provider, await response.json()));
   }
 }
 
-export function createApiGeneratorFromEnv(
-  env: NodeJS.ProcessEnv,
-  fetchImpl?: FetchLike,
-): ApiGenerator {
+export function createApiGeneratorFromEnv(env: NodeJS.ProcessEnv): ApiGenerator {
   const provider = (env.CHAOS_API_PROVIDER ?? 'anthropic').trim().toLowerCase();
   if (provider !== 'anthropic' && provider !== 'gemini' && provider !== 'openai') {
     throw new Error(`Unsupported CHAOS_API_PROVIDER '${provider}'. Use anthropic, gemini, or openai.`);
@@ -164,6 +172,5 @@ export function createApiGeneratorFromEnv(
     provider,
     model: env.CHAOS_MODEL?.trim() || DEFAULT_MODELS[provider],
     apiKey: env[KEY_ENV[provider]] ?? '',
-    fetchImpl,
   });
 }

@@ -125,14 +125,20 @@ function advertisesFlag(help: string, flag: string): boolean {
 }
 
 export type SpawnFn = (command: string, args: string[], options: SpawnOptions) => ChildProcess;
-export type HelpFn = (command: string) => Promise<string>;
+export type HelpFn = (command: string, env: NodeJS.ProcessEnv) => Promise<string>;
 
-function defaultHelp(command: string): Promise<string> {
+export function defaultHelp(command: string, env: NodeJS.ProcessEnv): Promise<string> {
   return new Promise((resolve, reject) => {
-    execFile(command, ['--help'], { shell: false, timeout: 10_000, maxBuffer: 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err && !stdout && !stderr) reject(err);
-      else resolve(`${stdout}\n${stderr}`);
-    });
+    execFile(
+      command,
+      ['--help'],
+      { shell: false, timeout: 10_000, maxBuffer: 1024 * 1024, env: minimalProviderEnv(env) },
+      (err, stdout, stderr) => {
+        const truncated = err !== null && (err.killed === true || (err as NodeJS.ErrnoException).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER');
+        if (err && (truncated || (!stdout && !stderr))) reject(err);
+        else resolve(`${stdout}\n${stderr}`);
+      },
+    );
   });
 }
 
@@ -187,7 +193,7 @@ export class CliGenerator implements LayerGenerator {
   private async verifyLockdown(helpFn: HelpFn): Promise<void> {
     let help: string;
     try {
-      help = await helpFn(this.preset);
+      help = await helpFn(this.preset, this.env);
     } catch {
       throw new Error(`CLI '${this.preset}' is not installed or not runnable; refusing to start cli provider.`);
     }
@@ -209,11 +215,12 @@ export class CliGenerator implements LayerGenerator {
     const { system, user } = buildGenerationMessages(ctx, repair);
     const cwd = await mkdtemp(join(tmpdir(), 'patchwork-cli-'));
     try {
+      signal.throwIfAborted();
       const config = buildCliSpawnConfig(this.preset, this.model, cwd, this.env);
       const stdout = await this.execute(config, `${system}\n\n${user}\n`, signal);
       return parseModelOutput(stdout);
     } finally {
-      await rm(cwd, { recursive: true, force: true });
+      await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
     }
   }
 
@@ -242,6 +249,7 @@ export class CliGenerator implements LayerGenerator {
       signal.addEventListener('abort', onAbort, { once: true });
 
       child.stdout?.on('data', (chunk: Buffer) => {
+        if (settled) return;
         size += chunk.length;
         if (size > MAX_STDOUT_BYTES) {
           child.kill('SIGKILL');

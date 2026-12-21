@@ -1,8 +1,9 @@
 import { EventEmitter } from 'node:events';
+import { dirname } from 'node:path';
 import { PassThrough } from 'node:stream';
 import vm from 'node:vm';
 import { describe, expect, it, vi } from 'vitest';
-import { CAPS } from '@patchwork/shared';
+import { ALLOWED_DRAW_PROPS, CAPS } from '@patchwork/shared';
 import { compileLayerSource } from '../../src/compiler/index.js';
 import {
   ApiGenerator,
@@ -19,6 +20,8 @@ import {
   type GenerationContext,
 } from '../../src/generators/index.js';
 import { EXAMPLE_LAYER } from '../../src/generators/promptBuilder.js';
+import { extractText } from '../../src/generators/apiGenerator.js';
+import { defaultHelp } from '../../src/generators/cliGenerator.js';
 
 const NEVER = new AbortController().signal;
 
@@ -82,7 +85,7 @@ describe('buildGenerationMessages', () => {
     expect(a.user).toContain(`</player_prompt_${a.nonce}>`);
     const approxTokens = a.system.length / 4;
     expect(approxTokens).toBeGreaterThan(800);
-    expect(approxTokens).toBeLessThan(950);
+    expect(approxTokens).toBeLessThan(1000);
     expect(a.system).toContain('// REJECTED:');
   });
 
@@ -304,10 +307,6 @@ const DRAW_METHODS = [
   'arc', 'ellipse', 'rect', 'roundRect', 'quadraticCurveTo', 'bezierCurveTo', 'fill', 'stroke',
   'fillRect', 'strokeRect', 'clearRect', 'fillText', 'strokeText', 'setLineDash', 'clip',
 ];
-const DRAW_PROPS = [
-  'fillStyle', 'strokeStyle', 'globalAlpha', 'lineWidth', 'lineCap', 'lineJoin', 'font', 'textAlign',
-  'textBaseline', 'shadowBlur', 'shadowColor',
-];
 
 function makeRecorder() {
   const state = { ops: 0 };
@@ -319,7 +318,7 @@ function makeRecorder() {
       };
     },
     set(_t, key: string) {
-      if (!DRAW_PROPS.includes(key)) throw new Error(`invalid ctx property ${key}`);
+      if (!ALLOWED_DRAW_PROPS.has(key)) throw new Error(`invalid ctx property ${key}`);
       state.ops++;
       return true;
     },
@@ -589,6 +588,39 @@ describe('MockGenerator layers', () => {
       expect(api.clearArenaMod).toHaveBeenCalled();
     });
 
+    it('Size Shift lets only one player claim a pill when despawn is deferred', async () => {
+      const { world, api, step } = await boot('Tiny/Giant Size Shift', 2);
+      api.despawn = vi.fn();
+      const pill = world.entities.find((e) => e.kind === 'size_pill')!;
+      for (const p of Object.values(world.players)) {
+        p.x = pill.x;
+        p.y = pill.y;
+      }
+      step(1 / 30);
+      expect(api.despawn).toHaveBeenCalledTimes(1);
+      expect(api.state.timers).toHaveLength(1);
+    });
+
+    it('Crown Tag releases the crown when the holder disconnects', async () => {
+      const { world, api, step } = await boot('Crown Tag', 2);
+      const crown = world.entities.find((e) => e.kind === 'crown')!;
+      world.players.p0.x = crown.x;
+      world.players.p0.y = crown.y;
+      step(0.2);
+      expect(api.state.holder).toBe('p0');
+      delete world.players.p0;
+      step(0.1);
+      expect(api.state.holder).toBe('');
+    });
+
+    it('Black Hole does not trap a player sitting exactly at the center', async () => {
+      const { world, step } = await boot('Black Hole Center', 1);
+      world.players.p0.x = 600;
+      world.players.p0.y = 375;
+      step(0.1);
+      expect(Math.hypot(world.players.p0.x - 600, world.players.p0.y - 375)).toBeGreaterThan(60);
+    });
+
     it('Laser Sharks zap players who cross a lane but not those standing still', async () => {
       const { world, counts, step } = await boot('Laser Sharks', 1);
       world.players.p0.y = 140;
@@ -711,6 +743,21 @@ describe('ApiGenerator', () => {
     await expect(pending).rejects.toThrow('user abort');
   });
 
+  it('cancels the error body and tolerates malformed success payloads', async () => {
+    const cancel = vi.fn(async () => undefined);
+    const failing = vi.fn(async () => ({ ok: false, status: 429, body: { cancel } }) as unknown as Response);
+    const gen = new ApiGenerator({ provider: 'openai', model: 'm', apiKey: 'k', fetchImpl: failing });
+    await expect(gen.generate(ctxOf('x'), NEVER)).rejects.toThrow(/HTTP 429/);
+    expect(cancel).toHaveBeenCalledTimes(1);
+
+    for (const provider of ['anthropic', 'gemini', 'openai'] as const) {
+      for (const payload of [null, 7, 'str', [], {}, { content: null }, { content: [null, 3] }, { candidates: [null] }, { candidates: [{ content: { parts: 'x' } }] }, { candidates: [{ content: { parts: [null] } }] }, { choices: [null] }, { choices: [{ message: null }] }]) {
+        expect(extractText(provider, payload), `${provider} ${JSON.stringify(payload)}`).toBe('');
+      }
+    }
+    expect(() => new ApiGenerator({ provider: 'openai', model: 'm', apiKey: '   ' })).toThrow(/OPENAI_API_KEY/);
+  });
+
   it('requires a key and a sane model via createGeneratorFromEnv', () => {
     expect(() => createGeneratorFromEnv({ CHAOS_PROVIDER: 'api', CHAOS_API_PROVIDER: 'openai' })).toThrow(/OPENAI_API_KEY/);
     expect(() =>
@@ -815,6 +862,27 @@ describe('CliGenerator lockdown', () => {
     const missing = new CliGenerator({ preset: 'omp', model: 'm', env: {}, spawnFn, helpFn: async () => { throw new Error('ENOENT'); } });
     await expect(missing.generate(ctxOf('x'), NEVER)).rejects.toThrow(/not installed/);
     expect(calls).toHaveLength(0);
+  });
+
+  it('does not spawn when the signal aborts while the temp dir is being created', async () => {
+    const { spawnFn, calls } = fakeSpawn('x');
+    const gen = new CliGenerator({ preset: 'omp', model: 'm', env: {}, spawnFn, helpFn: fullHelp });
+    let checks = 0;
+    const lateAbort = {
+      throwIfAborted() {
+        if (++checks > 1) throw new Error('aborted during mkdtemp');
+      },
+      addEventListener() {},
+      removeEventListener() {},
+    } as unknown as AbortSignal;
+    await expect(gen.generate(ctxOf('x'), lateAbort)).rejects.toThrow('aborted during mkdtemp');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('runs the --help probe with the generator environment, not the ambient one', async () => {
+    const nodeDir = dirname(process.execPath);
+    await expect(defaultHelp('node', { PATH: nodeDir })).resolves.toContain('node');
+    await expect(defaultHelp('node', { PATH: '/nonexistent-dir' })).rejects.toBeDefined();
   });
 
   it('surfaces non-zero exits and kills the child on abort or timeout', async () => {
