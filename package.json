@@ -8,7 +8,8 @@
   "scripts": {
     "build": "npm run build -w packages/shared && npm run build -w packages/server && npm run build -w packages/client",
     "typecheck": "npm run build -w packages/shared && npm run typecheck -w packages/server && npm run typecheck -w packages/client",
-    "test": "npm run build -w packages/shared && npm run test -w packages/shared && npm run test -w packages/server && npm run test -w packages/client"
+    "test": "npm run build -w packages/shared && npm run test -w packages/shared && npm run test -w packages/server && npm run test -w packages/client",
+    "start": "npm run start -w packages/server"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
