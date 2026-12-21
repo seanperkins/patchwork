@@ -144,9 +144,10 @@ it('discards messages from a terminated worker when newer revisions supersede im
   expect(parent.postMessage.mock.calls).toEqual([[{ type: 'loaded', ...newer }, '*']]);
 });
 
-async function renderInWorker(clientCode: string, failFrameSend = false) {
+async function renderInWorker(clientCode: string | string[], failFrameSend = false) {
+  const sources = [clientCode].flat();
   const worker = new Worker(
-    `const { parentPort, MessageChannel } = require('node:worker_threads');
+    `const { parentPort } = require('node:worker_threads');
     globalThis.self = { addEventListener(_type, listener) {
       parentPort.once('message', nativePort => {
         const port = {
@@ -177,7 +178,10 @@ async function renderInWorker(clientCode: string, failFrameSend = false) {
   });
   try {
     worker.postMessage(port2, [port2]);
-    port1.postMessage({ type: 'load', layers: [{ layerId: 'a', version: 1, clientCode }] });
+    port1.postMessage({
+      type: 'load',
+      layers: sources.map((source, index) => ({ layerId: String.fromCharCode(97 + index), version: 1, clientCode: source })),
+    });
     return { packet: await frame, events };
   } finally {
     port1.close();
@@ -219,6 +223,35 @@ it('attributes frame transfer failures before closing the active layer marker', 
   const { packet, events } = await renderInWorker('export function render(ctx) { ctx.fillRect(1, 2, 3, 4); }', true);
   expect(packet).toMatchObject({ type: 'layer_error', layerId: 'a', version: 1, message: 'Could not transfer frame' });
   expect(events.slice(-2)).toEqual(['layer_start:render', 'layer_error']);
+});
+
+it('removes deferred-task sources so a layer cannot run code in the next layer window', async () => {
+  const names = [
+    'MessageChannel', 'MessagePort', 'MessageEvent', 'Promise', 'setTimeout', 'setInterval', 'queueMicrotask',
+    'createImageBitmap', 'Blob', 'crypto', 'fetch', 'postMessage', 'addEventListener', 'self', 'globalThis',
+    'performance', 'navigator', 'TextEncoder', 'btoa', 'eval', 'WebAssembly', 'FinalizationRegistry',
+  ];
+  const { packet: bare } = await renderInWorker(
+    names.map(name => `if (typeof ${name} !== 'undefined') throw Error('reachable: ${name}');`).join('\n') +
+    '\nexport function render() {}',
+  );
+  expect(bare.message).toBeUndefined();
+
+  const healthy = 'export function render(ctx) { ctx.fillRect(1, 2, 3, 4); }';
+  const attackers = [
+    'export function render() { new MessageChannel(); }',
+    'export function render(ctx, world) { if (world.tick) crypto.getRandomValues(new Uint8Array(1)); }',
+    'export function render() { return new Blob([]); }',
+    'export function render() { queueMicrotask(() => { for (;;); }); }',
+    'export function render() { setTimeout(() => { for (;;); }, 0); }',
+    'export function render() { return createImageBitmap(1); }',
+  ];
+  for (const attacker of attackers) {
+    const { packet } = await renderInWorker([attacker, healthy]);
+    expect(packet, attacker).toMatchObject({ type: 'layer_error', layerId: 'a', version: 1 });
+  }
+  const { packet: after } = await renderInWorker(healthy);
+  expect(after.layers![0].fg).toEqual([{ op: 'fillRect', x: 1, y: 2, w: 3, h: 4 }]);
 });
 
 it('drops a malformed frame batch and accepts the next valid frame', () => {

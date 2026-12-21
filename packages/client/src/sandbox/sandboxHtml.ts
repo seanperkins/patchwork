@@ -266,16 +266,23 @@ function startRenderWorker(
 
   const drawProperties = new Set(properties);
   const NativePromise = Promise;
+  const encoder = new TextEncoder();
+  const encodeBase64 = btoa;
+  const addMessageListener = self.addEventListener.bind(self);
   const turn = new MessageChannel();
+  const postTurn = turn.port2.postMessage;
+  let resolveTurn: (() => void) | undefined;
+  turn.port1.onmessage = () => resolveTurn?.();
   function nextTask(): Promise<void> {
     return new NativePromise(resolve => {
-      turn.port1.onmessage = () => resolve();
-      turn.port2.postMessage(null);
+      resolveTurn = resolve;
+      postTurn.call(turn.port2, null);
     });
   }
 
   function lockIntrinsics(): void {
-    const visited = new Set<object>();
+    const scope = globalThis;
+    const visited = new Set<object>([scope]);
     function lock(value: unknown): void {
       if (!value || (typeof value !== 'object' && typeof value !== 'function') || visited.has(value)) return;
       visited.add(value);
@@ -289,26 +296,45 @@ function startRenderWorker(
       Object.freeze(value);
     }
 
-    for (const name of [
+    const keep = new Set([
       'Object', 'Function', 'Array', 'String', 'Number', 'Boolean', 'Symbol', 'BigInt',
-      'Math', 'JSON', 'Reflect', 'Promise', 'RegExp', 'Date', 'Error', 'EvalError',
+      'Math', 'JSON', 'Reflect', 'RegExp', 'Date', 'Error', 'EvalError',
       'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError', 'URIError', 'AggregateError',
-      'Map', 'Set', 'WeakMap', 'WeakSet', 'ArrayBuffer', 'SharedArrayBuffer', 'DataView',
+      'Map', 'Set', 'WeakMap', 'WeakSet', 'ArrayBuffer', 'DataView',
       'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
       'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
-      'TextEncoder',
-    ]) {
-      const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
+      'NaN', 'Infinity', 'undefined', 'isFinite', 'isNaN', 'parseInt', 'parseFloat',
+    ]);
+    for (const name of [...keep, 'Promise', 'SharedArrayBuffer', 'TextEncoder']) {
+      const descriptor = Object.getOwnPropertyDescriptor(scope, name);
       if (!descriptor) continue;
       lock(descriptor.value);
-      Object.defineProperty(globalThis, name, {
-        value: name === 'Promise' ? undefined : descriptor.value, writable: false, configurable: false,
-      });
+      if (keep.has(name)) Object.defineProperty(scope, name, { value: descriptor.value, writable: false, configurable: false });
     }
+    // Deferred-task sources a layer could use to run code outside its own attribution window.
+    for (const name of ['MessageChannel', 'MessagePort', 'MessageEvent', 'Event', 'EventTarget']) {
+      lock(Object.getOwnPropertyDescriptor(scope, name)?.value);
+    }
+    lock(Object.getPrototypeOf(scope));
+    lock(Object.getPrototypeOf(turn.port1));
     lock(Object.getPrototypeOf([][Symbol.iterator]()));
     lock(Object.getPrototypeOf(''[Symbol.iterator]()));
     lock(Object.getPrototypeOf(new Map()[Symbol.iterator]()));
     lock(Object.getPrototypeOf(new Set()[Symbol.iterator]()));
+
+    const names = new Set<string>();
+    for (let object: object | null = scope; object && object !== Object.prototype; object = Object.getPrototypeOf(object)) {
+      for (const name of Object.getOwnPropertyNames(object)) names.add(name);
+    }
+    for (const name of names) {
+      if (keep.has(name)) continue;
+      Reflect.deleteProperty(scope, name);
+      if (name in scope) {
+        try {
+          Object.defineProperty(scope, name, { value: undefined, writable: false, configurable: false });
+        } catch { /* a non-configurable own binding cannot be shadowed */ }
+      }
+    }
   }
   lockIntrinsics();
 
@@ -403,7 +429,7 @@ function startRenderWorker(
     });
   }
 
-  self.addEventListener('message', (event: MessageEvent) => {
+  addMessageListener('message', (event: MessageEvent) => {
     const port = event.ports[0];
     if (!port) return;
     const send = port.postMessage.bind(port);
@@ -421,10 +447,10 @@ function startRenderWorker(
           const marker = { frameId: 0, phase: 'import', layerId: layer.layerId, version: layer.version };
           send({ type: 'layer_start', ...marker });
           try {
-            const bytes = new TextEncoder().encode(layer.clientCode);
+            const bytes = encoder.encode(layer.clientCode);
             let binary = '';
             for (const byte of bytes) binary += String.fromCharCode(byte);
-            const module = await importModule('data:text/javascript;base64,' + btoa(binary)) as RenderModule;
+            const module = await importModule('data:text/javascript;base64,' + encodeBase64(binary)) as RenderModule;
             await nextTask();
             loaded.push({ layer, module });
           } catch (error) {
