@@ -423,4 +423,71 @@ describe('PreFlightPool', () => {
     expect(out.results[1].error).toMatch(/out of memory/i);
     expect(out.results[2].error).toMatch(/out of memory/i);
   });
+
+  it('isolates catastrophic regex timeout and BigInt WASM abort in a wave without poisoning innocent candidates or the pool', async () => {
+    const { world, shellState } = makeBase();
+    const good1 = await compileLayerSource(`
+      export function setup(world, api) {
+        api.spawn({ kind: 'wave-gem', x: 500, y: 300, r: 10, color: '#22c55e' });
+      }
+      export function update(world, dt, inputs, api) {
+        api.state.n = (api.state.n || 0) + 1;
+      }
+    `);
+    const good2 = await compileLayerSource(`
+      export function setup(world, api) {
+        if (!world.entities.some((e) => e.kind === 'wave-gem')) {
+          throw new Error('Missing good1 baseline after worker respawn');
+        }
+        api.state.sawGem = true;
+      }
+      export function update(world, dt, inputs, api) {
+        api.state.n = (api.state.n || 0) + 1;
+      }
+    `);
+    const regexBomb = await compileLayerSource(`
+      const R = /^(a+)+$/;
+      export function update() {
+        R.test('a'.repeat(40) + '1');
+      }
+    `);
+    const bigIntAbort = await compileLayerSource(`
+      export function update() {
+        let x = 2n;
+        for (let i = 0; i < 40; i++) x = x * x;
+      }
+    `);
+
+    const regexBatch = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [],
+      candidates: [
+        { layerId: 'r-good1', compiled: good1 },
+        { layerId: 'r-regex', compiled: regexBomb },
+        { layerId: 'r-good2', compiled: good2 },
+      ],
+    });
+    expect(regexBatch.results.map((r) => r.ok)).toEqual([true, false, true]);
+
+    const bigIntBatch = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [],
+      candidates: [
+        { layerId: 'b-good1', compiled: good1 },
+        { layerId: 'b-bigint', compiled: bigIntAbort },
+        { layerId: 'b-good2', compiled: good2 },
+      ],
+    });
+    expect(bigIntBatch.results.map((r) => r.ok)).toEqual([true, false, true]);
+
+    const followUp = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [],
+      candidates: [{ layerId: 'followup-good', compiled: good1 }],
+    });
+    expect(followUp.results[0].ok).toBe(true);
+  }, 15000);
 });

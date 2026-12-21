@@ -48,10 +48,24 @@ export interface PreFlightBatchResponse {
   results: PreFlightCandidateResult[];
 }
 
-interface WorkerRequestMsg {
+export interface PreFlightWorkerRequestMsg {
   jobId: number;
+  startIndex: number;
+  alreadyNormalized: boolean;
   req: PreFlightBatchRequest;
 }
+
+export type PreFlightWorkerReplyMsg =
+  | { type: 'candidate_start'; jobId: number; index: number; layerId: string }
+  | {
+      type: 'candidate_result';
+      jobId: number;
+      index: number;
+      result: PreFlightCandidateResult;
+      nextBaseline?: { world: World; shellState: ShellSimState };
+    }
+  | { type: 'job_done'; jobId: number }
+  | { type: 'worker_fatal'; jobId: number; index: number; error: string };
 
 interface SimState {
   world: World;
@@ -292,7 +306,18 @@ function runSingleTick(
         dt: DT,
         inputs: hookInputs,
         timeoutMs: SINGLE_HOOK_TIMEOUT_MS,
+        allowEvictOther: false,
       });
+      if (res.oomEvictedLayerId) {
+        return {
+          ok: false,
+          capExceeded: true,
+          candMs,
+          totalTickMs: performance.now() - tickStart,
+          cues,
+          error: `[${layer.layerId}.beforeMove] ${res.error ?? 'Memory limit exceeded'}`,
+        };
+      }
       const rec = reconcileHookResult(
         sim.world,
         sim.shellState,
@@ -336,7 +361,18 @@ function runSingleTick(
         dt: DT,
         inputs: hookInputs,
         timeoutMs: SINGLE_HOOK_TIMEOUT_MS,
+        allowEvictOther: false,
       });
+      if (res.oomEvictedLayerId) {
+        return {
+          ok: false,
+          capExceeded: true,
+          candMs,
+          totalTickMs: performance.now() - tickStart,
+          cues,
+          error: `[${layer.layerId}.update] ${res.error ?? 'Memory limit exceeded'}`,
+        };
+      }
       const rec = reconcileHookResult(
         sim.world,
         sim.shellState,
@@ -372,39 +408,124 @@ function runSingleTick(
   };
 }
 
-async function runBatch(req: PreFlightBatchRequest): Promise<PreFlightBatchResponse> {
+function isWasmAbortError(err: unknown): boolean {
+  if (err instanceof Error && err.name === 'RuntimeError') return true;
+  const msg = err instanceof Error ? err.message : String(err);
+  return /Aborted\(|Assertion failed|RuntimeError/i.test(msg);
+}
+
+async function runBatchStreaming(
+  msg: PreFlightWorkerRequestMsg,
+  post: (reply: PreFlightWorkerReplyMsg) => void,
+): Promise<void> {
+  const { jobId, startIndex, alreadyNormalized, req } = msg;
   const sandbox = await QuickJsSandbox.create();
+  let currentIndex = startIndex;
+  let wasmAborted = false;
+
   try {
-    let acceptedBaseline = normalizeBaseline(req.baseWorld, req.baseShellState);
+    let acceptedBaseline: SimState = alreadyNormalized
+      ? {
+          world: structuredClone(req.baseWorld),
+          shellState: structuredClone(req.baseShellState),
+        }
+      : normalizeBaseline(req.baseWorld, req.baseShellState);
     const acceptedLayers: PreFlightActiveLayer[] = req.activeLayers
       .filter((l) => l.enabled)
       .map((l) => ({ ...l }));
 
     for (const layer of acceptedLayers) {
-      sandbox.loadLayer(layer.layerId, layer.serverCode, SINGLE_HOOK_TIMEOUT_MS);
+      sandbox.loadLayer(layer.layerId, layer.serverCode, SINGLE_HOOK_TIMEOUT_MS, {
+        allowEvictOther: false,
+      });
     }
 
-    const results: PreFlightCandidateResult[] = [];
+    for (let offset = 0; offset < req.candidates.length; offset++) {
+      const cand = req.candidates[offset];
+      currentIndex = startIndex + offset;
+      post({ type: 'candidate_start', jobId, index: currentIndex, layerId: cand.layerId });
 
-    for (const cand of req.candidates) {
-      const result = validateSingleCandidate(sandbox, acceptedBaseline, acceptedLayers, cand);
-      if (result.ok && result.nextBaseline && result.acceptedEntry) {
-        acceptedBaseline = result.nextBaseline;
-        acceptedLayers.push(result.acceptedEntry);
-        results.push({ layerId: cand.layerId, ok: true, p95Ms: result.p95Ms });
-      } else {
-        sandbox.unloadLayer(cand.layerId);
-        results.push({
-          layerId: cand.layerId,
-          ok: false,
-          error: result.error ?? 'Pre-flight validation failed',
+      try {
+        const result = validateSingleCandidate(sandbox, acceptedBaseline, acceptedLayers, cand);
+        if (result.ok && result.nextBaseline && result.acceptedEntry) {
+          acceptedBaseline = result.nextBaseline;
+          acceptedLayers.push(result.acceptedEntry);
+          post({
+            type: 'candidate_result',
+            jobId,
+            index: currentIndex,
+            result: { layerId: cand.layerId, ok: true, p95Ms: result.p95Ms },
+            nextBaseline: acceptedBaseline,
+          });
+        } else {
+          try {
+            sandbox.unloadLayer(cand.layerId);
+          } catch (unloadErr) {
+            if (isWasmAbortError(unloadErr)) {
+              wasmAborted = true;
+              post({
+                type: 'worker_fatal',
+                jobId,
+                index: currentIndex,
+                error: result.error ?? (unloadErr instanceof Error ? unloadErr.message : String(unloadErr)),
+              });
+              return;
+            }
+          }
+          post({
+            type: 'candidate_result',
+            jobId,
+            index: currentIndex,
+            result: {
+              layerId: cand.layerId,
+              ok: false,
+              error: result.error ?? 'Pre-flight validation failed',
+            },
+          });
+        }
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        if (isWasmAbortError(err)) {
+          wasmAborted = true;
+          post({ type: 'worker_fatal', jobId, index: currentIndex, error: errMsg });
+          return;
+        }
+        try {
+          sandbox.unloadLayer(cand.layerId);
+        } catch (unloadErr) {
+          if (isWasmAbortError(unloadErr)) {
+            wasmAborted = true;
+            post({ type: 'worker_fatal', jobId, index: currentIndex, error: errMsg });
+            return;
+          }
+        }
+        post({
+          type: 'candidate_result',
+          jobId,
+          index: currentIndex,
+          result: { layerId: cand.layerId, ok: false, error: errMsg },
         });
       }
     }
 
-    return { results };
+    post({ type: 'job_done', jobId });
+  } catch (err) {
+    wasmAborted = true;
+    post({
+      type: 'worker_fatal',
+      jobId,
+      index: currentIndex,
+      error: err instanceof Error ? err.message : String(err),
+    });
   } finally {
-    sandbox.dispose();
+    if (wasmAborted) {
+      process.exit(1);
+    }
+    try {
+      sandbox.dispose();
+    } catch {
+      process.exit(1);
+    }
   }
 }
 
@@ -424,8 +545,11 @@ function validateSingleCandidate(
   let candHookBudgetMs = 0;
 
   try {
-    sandbox.loadLayer(cand.layerId, cand.compiled.serverCode, SINGLE_HOOK_TIMEOUT_MS);
+    sandbox.loadLayer(cand.layerId, cand.compiled.serverCode, SINGLE_HOOK_TIMEOUT_MS, {
+      allowEvictOther: false,
+    });
   } catch (err) {
+    if (isWasmAbortError(err)) throw err;
     return {
       ok: false,
       error: `Load failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -439,7 +563,13 @@ function validateSingleCandidate(
     sandbox.setWorldSnapshot(setupState.world, PRNG_SEED);
     const beforeSetup = snapshotHpAlive(setupState.world);
     const t0 = performance.now();
-    const setupRes = sandbox.runHook(cand.layerId, 'setup', { timeoutMs: SINGLE_HOOK_TIMEOUT_MS });
+    const setupRes = sandbox.runHook(cand.layerId, 'setup', {
+      timeoutMs: SINGLE_HOOK_TIMEOUT_MS,
+      allowEvictOther: false,
+    });
+    if (setupRes.oomEvictedLayerId) {
+      return { ok: false, error: `[setup] ${setupRes.error ?? 'Memory limit exceeded'}` };
+    }
     const setupRec = reconcileHookResult(
       setupState.world,
       setupState.shellState,
@@ -623,7 +753,11 @@ function validateSingleCandidate(
     sandbox.setWorldSnapshot(cleanupState.world);
     const cleanRes = sandbox.runHook(cand.layerId, 'cleanup', {
       timeoutMs: SINGLE_HOOK_TIMEOUT_MS,
+      allowEvictOther: false,
     });
+    if (cleanRes.oomEvictedLayerId) {
+      return { ok: false, error: `[cleanup] ${cleanRes.error ?? 'Memory limit exceeded'}` };
+    }
     const cleanRec = reconcileHookResult(
       cleanupState.world,
       cleanupState.shellState,
@@ -646,17 +780,7 @@ function validateSingleCandidate(
 
 if (parentPort) {
   const port = parentPort;
-  port.on('message', (msg: WorkerRequestMsg) => {
-    runBatch(msg.req)
-      .then((res) => {
-        port.postMessage({ jobId: msg.jobId, ok: true, res });
-      })
-      .catch((err) => {
-        port.postMessage({
-          jobId: msg.jobId,
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      });
+  port.on('message', (msg: PreFlightWorkerRequestMsg) => {
+    void runBatchStreaming(msg, (reply) => port.postMessage(reply));
   });
 }

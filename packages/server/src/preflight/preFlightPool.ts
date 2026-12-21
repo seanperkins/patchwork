@@ -2,15 +2,25 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import esbuild from 'esbuild';
-import { CAPS } from '@patchwork/shared';
+import { CAPS, type ShellSimState, type World } from '@patchwork/shared';
 import type {
+  PreFlightActiveLayer,
   PreFlightBatchRequest,
   PreFlightBatchResponse,
+  PreFlightCandidateResult,
+  PreFlightWorkerReplyMsg,
+  PreFlightWorkerRequestMsg,
 } from './preFlightWorker.js';
 
 interface QueuedJob {
   jobId: number;
   req: PreFlightBatchRequest;
+  results: Array<PreFlightCandidateResult | undefined>;
+  acceptedBaseline: { world: World; shellState: ShellSimState };
+  hasAcceptedBaseline: boolean;
+  acceptedLayers: PreFlightActiveLayer[];
+  nextIndex: number;
+  runningIndex: number;
   resolve: (res: PreFlightBatchResponse) => void;
   reject: (err: Error) => void;
 }
@@ -21,15 +31,7 @@ interface WorkerSlot {
   timeoutHandle: NodeJS.Timeout | null;
 }
 
-interface WorkerReplyMsg {
-  jobId: number;
-  ok: boolean;
-  res?: PreFlightBatchResponse;
-  error?: string;
-}
-
-const JOB_WALL_TIMEOUT_PER_CANDIDATE_MS = 3000;
-const MIN_JOB_WALL_TIMEOUT_MS = 3000;
+const CANDIDATE_WALL_TIMEOUT_MS = 3000;
 
 let cachedWorkerCode: string | null = null;
 
@@ -78,6 +80,20 @@ export class PreFlightPool {
     this.maxWorkers = Math.min(Math.max(1, maxWorkers), CAPS.MAX_PREFLIGHT_WORKERS);
   }
 
+  private armCandidateTimer(slot: WorkerSlot, job: QueuedJob): void {
+    if (slot.timeoutHandle) {
+      clearTimeout(slot.timeoutHandle);
+    }
+    slot.timeoutHandle = setTimeout(() => {
+      if (slot.currentJob === job) {
+        this.handleWorkerFault(
+          slot,
+          `Pre-flight candidate timed out after ${CANDIDATE_WALL_TIMEOUT_MS}ms`,
+        );
+      }
+    }, CANDIDATE_WALL_TIMEOUT_MS);
+  }
+
   private createSlot(): WorkerSlot {
     const worker = spawnPreFlightWorker();
     const slot: WorkerSlot = {
@@ -86,22 +102,50 @@ export class PreFlightPool {
       timeoutHandle: null,
     };
 
-    worker.on('message', (msg: WorkerReplyMsg) => {
+    worker.on('message', (msg: PreFlightWorkerReplyMsg) => {
       const job = slot.currentJob;
       if (!job || msg.jobId !== job.jobId) return;
 
-      if (slot.timeoutHandle) {
-        clearTimeout(slot.timeoutHandle);
-        slot.timeoutHandle = null;
+      switch (msg.type) {
+        case 'candidate_start': {
+          job.runningIndex = msg.index;
+          this.armCandidateTimer(slot, job);
+          break;
+        }
+        case 'candidate_result': {
+          job.results[msg.index] = msg.result;
+          job.nextIndex = Math.max(job.nextIndex, msg.index + 1);
+          if (msg.result.ok && msg.nextBaseline) {
+            const cand = job.req.candidates[msg.index];
+            job.acceptedBaseline = msg.nextBaseline;
+            job.hasAcceptedBaseline = true;
+            if (cand) {
+              job.acceptedLayers.push({
+                layerId: cand.layerId,
+                serverCode: cand.compiled.serverCode,
+                enabled: true,
+              });
+            }
+          }
+          this.armCandidateTimer(slot, job);
+          break;
+        }
+        case 'job_done': {
+          if (slot.timeoutHandle) {
+            clearTimeout(slot.timeoutHandle);
+            slot.timeoutHandle = null;
+          }
+          slot.currentJob = null;
+          this.finishJob(job);
+          this.drainQueue();
+          break;
+        }
+        case 'worker_fatal': {
+          job.runningIndex = msg.index;
+          this.handleWorkerFault(slot, msg.error || 'Pre-flight worker fatal error');
+          break;
+        }
       }
-      slot.currentJob = null;
-
-      if (msg.ok && msg.res) {
-        job.resolve(msg.res);
-      } else {
-        job.reject(new Error(msg.error ?? 'Pre-flight worker failed'));
-      }
-      this.drainQueue();
     });
 
     worker.on('error', (err) => {
@@ -122,6 +166,18 @@ export class PreFlightPool {
     return slot;
   }
 
+  private finishJob(job: QueuedJob): void {
+    const finalResults: PreFlightCandidateResult[] = job.req.candidates.map(
+      (c, i) =>
+        job.results[i] ?? {
+          layerId: c.layerId,
+          ok: false,
+          error: 'Pre-flight candidate did not complete',
+        },
+    );
+    job.resolve({ results: finalResults });
+  }
+
   private handleWorkerFault(slot: WorkerSlot, reason: string): void {
     if (slot.timeoutHandle) {
       clearTimeout(slot.timeoutHandle);
@@ -135,14 +191,27 @@ export class PreFlightPool {
 
     void slot.worker.terminate();
 
-    if (job) {
-      job.resolve({
-        results: job.req.candidates.map((c) => ({
-          layerId: c.layerId,
+    if (job && !this.terminated) {
+      const failedIdx = Math.min(
+        Math.max(job.nextIndex, job.runningIndex),
+        job.req.candidates.length - 1,
+      );
+      const failedCand = job.req.candidates[failedIdx];
+      if (failedCand && !job.results[failedIdx]) {
+        job.results[failedIdx] = {
+          layerId: failedCand.layerId,
           ok: false,
           error: reason,
-        })),
-      });
+        };
+      }
+      job.nextIndex = failedIdx + 1;
+      job.runningIndex = job.nextIndex;
+
+      if (job.nextIndex < job.req.candidates.length) {
+        this.queue.unshift(job);
+      } else {
+        this.finishJob(job);
+      }
     }
 
     if (!this.terminated) {
@@ -152,18 +221,22 @@ export class PreFlightPool {
 
   private dispatchToSlot(slot: WorkerSlot, job: QueuedJob): void {
     slot.currentJob = job;
+    job.runningIndex = job.nextIndex;
+    this.armCandidateTimer(slot, job);
 
-    const wallMs = Math.max(
-      MIN_JOB_WALL_TIMEOUT_MS,
-      job.req.candidates.length * JOB_WALL_TIMEOUT_PER_CANDIDATE_MS + 500,
-    );
-    slot.timeoutHandle = setTimeout(() => {
-      if (slot.currentJob === job) {
-        this.handleWorkerFault(slot, `Pre-flight worker timed out after ${wallMs}ms`);
-      }
-    }, wallMs);
-
-    slot.worker.postMessage({ jobId: job.jobId, req: job.req });
+    const remainingCandidates = job.req.candidates.slice(job.nextIndex);
+    const msg: PreFlightWorkerRequestMsg = {
+      jobId: job.jobId,
+      startIndex: job.nextIndex,
+      alreadyNormalized: job.hasAcceptedBaseline,
+      req: {
+        baseWorld: job.acceptedBaseline.world,
+        baseShellState: job.acceptedBaseline.shellState,
+        activeLayers: job.acceptedLayers,
+        candidates: remainingCandidates,
+      },
+    };
+    slot.worker.postMessage(msg);
   }
 
   private drainQueue(): void {
@@ -193,6 +266,15 @@ export class PreFlightPool {
       const job: QueuedJob = {
         jobId: this.nextJobId++,
         req,
+        results: new Array<PreFlightCandidateResult | undefined>(req.candidates.length),
+        acceptedBaseline: {
+          world: req.baseWorld,
+          shellState: req.baseShellState,
+        },
+        hasAcceptedBaseline: false,
+        acceptedLayers: req.activeLayers.filter((l) => l.enabled).map((l) => ({ ...l })),
+        nextIndex: 0,
+        runningIndex: 0,
         resolve,
         reject,
       };

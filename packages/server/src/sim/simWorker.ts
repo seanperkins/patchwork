@@ -151,7 +151,11 @@ async function main(): Promise<void> {
         sandbox.setWorldSnapshot(targetWorld);
         const res = sandbox.runHook(layer.layerId, 'cleanup', {
           timeoutMs: Math.min(hookTimeoutMs, 50),
+          allowEvictOther: false,
         });
+        if (res.oomEvictedLayerId && res.oomEvictedLayerId !== layer.layerId) {
+          handleOomEvictions([res.oomEvictedLayerId]);
+        }
         reconcileHookResult(targetWorld, targetShell, layer.layerId, res, false);
       } catch {
       } finally {
@@ -161,6 +165,23 @@ async function main(): Promise<void> {
 
     purgeLayerFromWorld(targetWorld, targetShell, layer.layerId);
     slowTicks.delete(layer.layerId);
+  }
+
+  function handleOomEvictions(
+    evictedIds: string[],
+    reason = 'InternalError: out of memory (exceeded 32 MB aggregate room memory limit)',
+    extraWorld?: World,
+    extraShell?: ShellSimState,
+  ): void {
+    for (const evictedId of evictedIds) {
+      if (extraWorld && extraShell) {
+        purgeLayerFromWorld(extraWorld, extraShell, evictedId);
+      }
+      const evictedIdx = layers.findIndex((l) => l.layerId === evictedId);
+      if (evictedIdx >= 0) {
+        quarantineLayer(evictedIdx, reason);
+      }
+    }
   }
 
   function quarantineLayer(idx: number, reason: string): void {
@@ -259,13 +280,7 @@ async function main(): Promise<void> {
         totalStackMs += elapsed;
 
         if (res.oomEvictedLayerId && res.oomEvictedLayerId !== layer.layerId) {
-          const evictedIdx = layers.findIndex((l) => l.layerId === res.oomEvictedLayerId);
-          if (evictedIdx >= 0) {
-            quarantineLayer(
-              evictedIdx,
-              'InternalError: out of memory (exceeded 32 MB aggregate room memory limit)',
-            );
-          }
+          handleOomEvictions([res.oomEvictedLayerId]);
         }
         if (!rec.ok && (!res.oomEvictedLayerId || res.oomEvictedLayerId === layer.layerId)) {
           quarantineLayer(i, rec.error ?? 'beforeMove hook failed');
@@ -323,13 +338,7 @@ async function main(): Promise<void> {
         totalStackMs += elapsed;
 
         if (res.oomEvictedLayerId && res.oomEvictedLayerId !== layer.layerId) {
-          const evictedIdx = layers.findIndex((l) => l.layerId === res.oomEvictedLayerId);
-          if (evictedIdx >= 0) {
-            quarantineLayer(
-              evictedIdx,
-              'InternalError: out of memory (exceeded 32 MB aggregate room memory limit)',
-            );
-          }
+          handleOomEvictions([res.oomEvictedLayerId]);
         }
         if (!rec.ok && (!res.oomEvictedLayerId || res.oomEvictedLayerId === layer.layerId)) {
           quarantineLayer(i, rec.error ?? 'update hook failed');
@@ -440,12 +449,28 @@ async function main(): Promise<void> {
         Atomics.store(sabView, SAB_ACTIVE_LAYER_IDX, SAB_STAGED_LAYER_OFFSET + k);
         Atomics.store(sabView, SAB_ACTIVE_HOOK_CODE, HOOK_SETUP);
 
-        sandbox.loadLayer(item.layerId, item.serverCode, hookTimeoutMs);
+        const loaded = sandbox.loadLayer(item.layerId, item.serverCode, hookTimeoutMs, {
+          allowEvictOther: true,
+        });
+        if (loaded.evictedLayerIds.length > 0) {
+          handleOomEvictions(
+            loaded.evictedLayerIds,
+            'InternalError: out of memory (exceeded 32 MB aggregate room memory limit)',
+            stagedWorld,
+            stagedShell,
+          );
+        }
         loadedIds.push(item.layerId);
 
         if (sandbox.hasHook(item.layerId, 'setup')) {
           sandbox.setWorldSnapshot(stagedWorld);
-          const res = sandbox.runHook(item.layerId, 'setup', { timeoutMs: hookTimeoutMs });
+          const res = sandbox.runHook(item.layerId, 'setup', {
+            timeoutMs: hookTimeoutMs,
+            allowEvictOther: false,
+          });
+          if (res.oomEvictedLayerId && res.oomEvictedLayerId !== item.layerId) {
+            handleOomEvictions([res.oomEvictedLayerId], undefined, stagedWorld, stagedShell);
+          }
           const rec = reconcileHookResult(stagedWorld, stagedShell, item.layerId, res, false);
           if (!rec.ok || rec.capExceeded) {
             throw new Error(rec.error ?? 'Staged layer setup exceeded capacity');
@@ -522,11 +547,18 @@ async function main(): Promise<void> {
         Atomics.store(sabView, SAB_ACTIVE_HOOK_CODE, HOOK_SETUP);
         try {
           sandbox.setWorldSnapshot(world);
-          const res = sandbox.runHook(layer.layerId, 'setup', { timeoutMs: hookTimeoutMs });
+          const res = sandbox.runHook(layer.layerId, 'setup', {
+            timeoutMs: hookTimeoutMs,
+            allowEvictOther: false,
+          });
+          if (res.oomEvictedLayerId && res.oomEvictedLayerId !== layer.layerId) {
+            handleOomEvictions([res.oomEvictedLayerId]);
+          }
           const rec = reconcileHookResult(world, shellState, layer.layerId, res, false);
           if (!rec.ok) {
             layer.enabled = false;
             layer.status = 'quarantined';
+            sandbox.unloadLayer(layer.layerId);
             purgeLayerFromWorld(world, shellState, layer.layerId);
           }
         } finally {
@@ -574,10 +606,21 @@ async function main(): Promise<void> {
       Atomics.store(sabView, SAB_ACTIVE_LAYER_IDX, i);
       Atomics.store(sabView, SAB_ACTIVE_HOOK_CODE, HOOK_SETUP);
       try {
-        sandbox.loadLayer(layer.layerId, layer.serverCode, hookTimeoutMs);
+        const loaded = sandbox.loadLayer(layer.layerId, layer.serverCode, hookTimeoutMs, {
+          allowEvictOther: true,
+        });
+        if (loaded.evictedLayerIds.length > 0) {
+          handleOomEvictions(loaded.evictedLayerIds);
+        }
         if (sandbox.hasHook(layer.layerId, 'setup')) {
           sandbox.setWorldSnapshot(world);
-          const res = sandbox.runHook(layer.layerId, 'setup', { timeoutMs: hookTimeoutMs });
+          const res = sandbox.runHook(layer.layerId, 'setup', {
+            timeoutMs: hookTimeoutMs,
+            allowEvictOther: false,
+          });
+          if (res.oomEvictedLayerId && res.oomEvictedLayerId !== layer.layerId) {
+            handleOomEvictions([res.oomEvictedLayerId]);
+          }
           const rec = reconcileHookResult(world, shellState, layer.layerId, res, false);
           if (!rec.ok) {
             layer.enabled = false;
@@ -632,7 +675,12 @@ async function main(): Promise<void> {
           Atomics.store(sabView, SAB_ACTIVE_LAYER_IDX, i);
           Atomics.store(sabView, SAB_ACTIVE_HOOK_CODE, HOOK_SETUP);
           try {
-            sandbox.loadLayer(layer.layerId, layer.serverCode, hookTimeoutMs);
+            const loaded = sandbox.loadLayer(layer.layerId, layer.serverCode, hookTimeoutMs, {
+              allowEvictOther: true,
+            });
+            if (loaded.evictedLayerIds.length > 0) {
+              handleOomEvictions(loaded.evictedLayerIds);
+            }
           } catch {
             layer.enabled = false;
             layer.status = 'quarantined';
@@ -809,10 +857,21 @@ async function main(): Promise<void> {
         Atomics.store(sabView, SAB_ACTIVE_LAYER_IDX, idx);
         Atomics.store(sabView, SAB_ACTIVE_HOOK_CODE, HOOK_SETUP);
         try {
-          sandbox.loadLayer(layer.layerId, layer.serverCode, hookTimeoutMs);
+          const loaded = sandbox.loadLayer(layer.layerId, layer.serverCode, hookTimeoutMs, {
+            allowEvictOther: true,
+          });
+          if (loaded.evictedLayerIds.length > 0) {
+            handleOomEvictions(loaded.evictedLayerIds, undefined, cloneWorld, cloneShell);
+          }
           if (sandbox.hasHook(layer.layerId, 'setup')) {
             sandbox.setWorldSnapshot(cloneWorld);
-            const res = sandbox.runHook(layer.layerId, 'setup', { timeoutMs: hookTimeoutMs });
+            const res = sandbox.runHook(layer.layerId, 'setup', {
+              timeoutMs: hookTimeoutMs,
+              allowEvictOther: false,
+            });
+            if (res.oomEvictedLayerId && res.oomEvictedLayerId !== layer.layerId) {
+              handleOomEvictions([res.oomEvictedLayerId], undefined, cloneWorld, cloneShell);
+            }
             const rec = reconcileHookResult(cloneWorld, cloneShell, layer.layerId, res, false);
             if (!rec.ok || rec.capExceeded) {
               ok = false;
@@ -902,10 +961,21 @@ async function main(): Promise<void> {
         try {
           Atomics.store(sabView, SAB_ACTIVE_LAYER_IDX, SAB_STAGED_LAYER_OFFSET);
           Atomics.store(sabView, SAB_ACTIVE_HOOK_CODE, HOOK_SETUP);
-          sandbox.loadLayer(msg.layerId, msg.serverCode, hookTimeoutMs);
+          const loaded = sandbox.loadLayer(msg.layerId, msg.serverCode, hookTimeoutMs, {
+            allowEvictOther: true,
+          });
+          if (loaded.evictedLayerIds.length > 0) {
+            handleOomEvictions(loaded.evictedLayerIds, undefined, cloneWorld, cloneShell);
+          }
           if (sandbox.hasHook(msg.layerId, 'setup')) {
             sandbox.setWorldSnapshot(cloneWorld);
-            const res = sandbox.runHook(msg.layerId, 'setup', { timeoutMs: hookTimeoutMs });
+            const res = sandbox.runHook(msg.layerId, 'setup', {
+              timeoutMs: hookTimeoutMs,
+              allowEvictOther: false,
+            });
+            if (res.oomEvictedLayerId && res.oomEvictedLayerId !== msg.layerId) {
+              handleOomEvictions([res.oomEvictedLayerId], undefined, cloneWorld, cloneShell);
+            }
             const rec = reconcileHookResult(cloneWorld, cloneShell, msg.layerId, res, false);
             if (!rec.ok || rec.capExceeded) {
               ok = false;
@@ -931,12 +1001,13 @@ async function main(): Promise<void> {
           };
           stackRevision += 1;
         } else {
-          // Restore previous code into QuickJS so live layer stays intact
+        if (prev.enabled && prev.status === 'active') {
           try {
             sandbox.loadLayer(prev.layerId, prev.serverCode, hookTimeoutMs);
           } catch {
             // Keep existing status
           }
+        }
         }
         post({
           type: 'sim:ack',
@@ -970,7 +1041,12 @@ async function main(): Promise<void> {
           Atomics.store(sabView, SAB_ACTIVE_LAYER_IDX, i);
           Atomics.store(sabView, SAB_ACTIVE_HOOK_CODE, HOOK_SETUP);
           try {
-            sandbox.loadLayer(layer.layerId, layer.serverCode, hookTimeoutMs);
+            const loaded = sandbox.loadLayer(layer.layerId, layer.serverCode, hookTimeoutMs, {
+              allowEvictOther: true,
+            });
+            if (loaded.evictedLayerIds.length > 0) {
+              handleOomEvictions(loaded.evictedLayerIds);
+            }
           } catch {
             layer.enabled = false;
             layer.status = 'quarantined';

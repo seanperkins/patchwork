@@ -32,6 +32,9 @@ export interface RunRenderTestResult {
 }
 
 const MEMORY_LIMIT_BYTES = 32 * 1024 * 1024;
+const PER_LAYER_MEMORY_LIMIT_BYTES = 8 * 1024 * 1024;
+const SMALL_LOAD_THRESHOLD_BYTES = 1024 * 1024;
+const GROWTH_ATTRIBUTION_THRESHOLD_BYTES = 64 * 1024;
 const MAX_STACK_BYTES = 512 * 1024;
 
 const HARDEN_REALM_JS = `
@@ -725,16 +728,37 @@ export class QuickJsSandbox {
     }
   }
 
-  loadLayer(layerId: string, serverCode: string, timeoutMs = 50): void {
+  loadLayer(
+    layerId: string,
+    serverCode: string,
+    timeoutMs = 50,
+    opts?: { allowEvictOther?: boolean },
+  ): { evictedLayerIds: string[] } {
     if (this.disposed) throw new Error('QuickJsSandbox is disposed');
     this.unloadLayer(layerId);
+
+    const allowEvictOther = opts?.allowEvictOther ?? false;
+    const evictedLayerIds: string[] = [];
+
+    if (allowEvictOther) {
+      while (
+        this.isolates.size > 0 &&
+        this.getOtherIsolatesMemoryBytes(layerId) > MEMORY_LIMIT_BYTES - SMALL_LOAD_THRESHOLD_BYTES
+      ) {
+        const largestId = this.findLargestIsolateId();
+        if (!largestId) break;
+        this.unloadLayer(largestId);
+        evictedLayerIds.push(largestId);
+      }
+    }
 
     const iso = this.createLayerIsolate();
     let exportsHandle: QuickJSHandle | undefined;
     try {
-      const otherBytes = this.getOtherIsolatesMemoryBytes(layerId);
+      let otherBytes = this.getOtherIsolatesMemoryBytes(layerId);
       const remainingBytes = Math.max(0, MEMORY_LIMIT_BYTES - otherBytes);
-      iso.runtime.setMemoryLimit(Math.max(1024 * 1024, remainingBytes));
+      const effectiveLimit = Math.min(PER_LAYER_MEMORY_LIMIT_BYTES, remainingBytes);
+      iso.runtime.setMemoryLimit(Math.max(1024 * 1024, effectiveLimit));
 
       const wrapped = `(function() {
         const exports = {};
@@ -747,7 +771,7 @@ export class QuickJsSandbox {
         iso.runtime,
         timeoutMs,
         () => iso.vm.evalCode(wrapped, `layer:${layerId}.cjs`),
-        remainingBytes,
+        effectiveLimit,
       );
 
       if (evalRes.error) {
@@ -755,7 +779,7 @@ export class QuickJsSandbox {
         evalRes.error.dispose();
         throw new Error(
           memoryLimitExceeded
-            ? 'InternalError: out of memory (exceeded 32 MB memory limit)'
+            ? 'InternalError: out of memory (exceeded memory limit)'
             : rawMsg,
         );
       }
@@ -765,7 +789,7 @@ export class QuickJsSandbox {
         iso.runtime,
         timeoutMs,
         () => iso.vm.callFunction(iso.registerLayerFn, iso.vm.undefined, exportsHandle!),
-        remainingBytes,
+        effectiveLimit,
       );
       exportsHandle.dispose();
       exportsHandle = undefined;
@@ -780,12 +804,30 @@ export class QuickJsSandbox {
       regRes.value.dispose();
 
       iso.lastMemoryBytes = getRuntimeMemoryBytes(iso.runtime);
+      if (iso.lastMemoryBytes > PER_LAYER_MEMORY_LIMIT_BYTES) {
+        throw new Error('InternalError: out of memory (exceeded 8 MB per-layer memory limit)');
+      }
       if (otherBytes + iso.lastMemoryBytes > MEMORY_LIMIT_BYTES) {
-        throw new Error('InternalError: out of memory (exceeded 32 MB aggregate room memory limit)');
+        if (allowEvictOther && iso.lastMemoryBytes <= SMALL_LOAD_THRESHOLD_BYTES) {
+          while (
+            this.isolates.size > 0 &&
+            otherBytes + iso.lastMemoryBytes > MEMORY_LIMIT_BYTES
+          ) {
+            const largestId = this.findLargestIsolateId();
+            if (!largestId) break;
+            this.unloadLayer(largestId);
+            evictedLayerIds.push(largestId);
+            otherBytes = this.getOtherIsolatesMemoryBytes(layerId);
+          }
+        }
+        if (otherBytes + iso.lastMemoryBytes > MEMORY_LIMIT_BYTES) {
+          throw new Error('InternalError: out of memory (exceeded 32 MB aggregate room memory limit)');
+        }
       }
 
       iso.hooks = new Set(JSON.parse(presentJson) as ServerHookName[]);
       this.isolates.set(layerId, iso);
+      return { evictedLayerIds };
     } catch (err) {
       exportsHandle?.dispose();
       disposeIsolate(iso);
@@ -862,7 +904,12 @@ export class QuickJsSandbox {
   runHook(
     layerId: string,
     hook: ServerHookName,
-    args: { dt?: number; inputs?: Record<string, HookPlayerInput>; timeoutMs: number },
+    args: {
+      dt?: number;
+      inputs?: Record<string, HookPlayerInput>;
+      timeoutMs: number;
+      allowEvictOther?: boolean;
+    },
   ): HookExecResult {
     if (this.disposed) {
       return { ok: false, durationMs: 0, error: 'QuickJsSandbox is disposed', commands: [] };
@@ -872,6 +919,8 @@ export class QuickJsSandbox {
       return { ok: true, skipped: true, durationMs: 0, commands: [] };
     }
 
+    const allowEvictOther = args.allowEvictOther ?? true;
+    const prevMem = iso.lastMemoryBytes;
     const t0 = performance.now();
     let idHandle: QuickJSHandle | undefined;
     let hookHandle: QuickJSHandle | undefined;
@@ -900,7 +949,8 @@ export class QuickJsSandbox {
     try {
       const otherBytes = this.getOtherIsolatesMemoryBytes(layerId);
       const remainingBytes = Math.max(0, MEMORY_LIMIT_BYTES - otherBytes);
-      iso.runtime.setMemoryLimit(Math.max(1024 * 1024, remainingBytes));
+      const effectiveLimit = Math.min(PER_LAYER_MEMORY_LIMIT_BYTES, remainingBytes);
+      iso.runtime.setMemoryLimit(Math.max(1024 * 1024, effectiveLimit));
 
       this.syncWorldIntoIsolate(iso, args.timeoutMs);
 
@@ -923,7 +973,7 @@ export class QuickJsSandbox {
             dtHandle!,
             inputsHandle ?? iso.vm.undefined,
           ),
-        remainingBytes,
+        effectiveLimit,
       );
 
       const durationMs = performance.now() - t0;
@@ -933,16 +983,21 @@ export class QuickJsSandbox {
         res.error.dispose();
         const isOom = memoryLimitExceeded || /out of memory/i.test(rawMsg);
         const msg = isOom
-          ? 'InternalError: out of memory (exceeded 32 MB memory limit)'
+          ? 'InternalError: out of memory (exceeded memory limit)'
           : rawMsg;
         iso.lastMemoryBytes = getRuntimeMemoryBytes(iso.runtime);
+        const growth = iso.lastMemoryBytes - prevMem;
         disposeLocals();
         if (isOom) {
           const largestId = this.findLargestIsolateId();
-          const culpritId =
-            remainingBytes < 4 * 1024 * 1024 && largestId && largestId !== layerId
-              ? largestId
-              : layerId;
+          const blameOther =
+            allowEvictOther &&
+            iso.lastMemoryBytes <= PER_LAYER_MEMORY_LIMIT_BYTES &&
+            growth < GROWTH_ATTRIBUTION_THRESHOLD_BYTES &&
+            remainingBytes < 4 * 1024 * 1024 &&
+            largestId !== null &&
+            largestId !== layerId;
+          const culpritId = blameOther ? largestId : layerId;
           this.unloadLayer(culpritId);
           return {
             ok: false,
@@ -960,11 +1015,25 @@ export class QuickJsSandbox {
       disposeLocals();
 
       iso.lastMemoryBytes = getRuntimeMemoryBytes(iso.runtime);
+      const growth = iso.lastMemoryBytes - prevMem;
+
+      if (iso.lastMemoryBytes > PER_LAYER_MEMORY_LIMIT_BYTES) {
+        this.unloadLayer(layerId);
+        return {
+          ok: false,
+          durationMs,
+          error: 'InternalError: out of memory (exceeded 8 MB per-layer memory limit)',
+          oomEvictedLayerId: layerId,
+          commands: [],
+        };
+      }
+
       let oomEvictedLayerId: string | undefined;
       if (otherBytes + iso.lastMemoryBytes > MEMORY_LIMIT_BYTES) {
-        const largestId = this.findLargestIsolateId() ?? layerId;
-        this.unloadLayer(largestId);
-        if (largestId === layerId) {
+        const blameSelf = !allowEvictOther || growth >= GROWTH_ATTRIBUTION_THRESHOLD_BYTES;
+        const culpritId = blameSelf ? layerId : (this.findLargestIsolateId() ?? layerId);
+        this.unloadLayer(culpritId);
+        if (culpritId === layerId) {
           return {
             ok: false,
             durationMs,
@@ -973,7 +1042,7 @@ export class QuickJsSandbox {
             commands: [],
           };
         }
-        oomEvictedLayerId = largestId;
+        oomEvictedLayerId = culpritId;
       }
 
       const parsed = JSON.parse(outJson) as RawHookPayload;

@@ -690,7 +690,7 @@ describe('SimHost & SimWorker', () => {
       const chunks = [];
       export function update(world) {
         if (world.tick % 2 === 0 && chunks.length < 7) {
-          chunks.push('m'.repeat(2 * 1024 * 1024) + String(world.tick));
+          chunks.push('m'.repeat(1024 * 1024) + String(world.tick));
         }
       }
     `);
@@ -706,6 +706,8 @@ describe('SimHost & SimWorker', () => {
         { layerId: 'agg-h1', version: 1, serverCode: subCapHoarder.serverCode },
         { layerId: 'agg-h2', version: 1, serverCode: subCapHoarder.serverCode },
         { layerId: 'agg-h3', version: 1, serverCode: subCapHoarder.serverCode },
+        { layerId: 'agg-h4', version: 1, serverCode: subCapHoarder.serverCode },
+        { layerId: 'agg-h5', version: 1, serverCode: subCapHoarder.serverCode },
         { layerId: 'agg-victim', version: 1, serverCode: victim.serverCode },
       ],
     });
@@ -723,5 +725,86 @@ describe('SimHost & SimWorker', () => {
       () => Number(host.getSnapshot().world.state['agg-victim']?.ticks ?? 0) > vTicks + 2,
       2000,
     );
+  });
+
+  it('rejects heavy staged setup without silently evicting committed layers, and evicts tight hoarders so innocent drops commit', async () => {
+    const host = track(new SimHost({ hookTimeoutMs: 500 }));
+    const quarantined: SimQuarantineEvent[] = [];
+    host.onLayerQuarantined((e) => quarantined.push(e));
+
+    await host.start('arena', defaultPlayers);
+
+    const makeSetupHolder = (mb: number) =>
+      compileLayerSource(`
+        const held = [];
+        export function setup() {
+          for (let i = 0; i < ${mb}; i++) held.push('h'.repeat(1024 * 1024) + String(i));
+        }
+        export function update(world, dt, inputs, api) {
+          api.state.ticks = (api.state.ticks || 0) + 1;
+        }
+      `);
+
+    const [c1, c2, c3, c4, heavyStaged, innocentDrop] = await Promise.all([
+      makeSetupHolder(7),
+      makeSetupHolder(7),
+      makeSetupHolder(7),
+      makeSetupHolder(7),
+      makeSetupHolder(6),
+      compileLayerSource(`
+        export function setup(world, api) {
+          api.state.dropped = true;
+        }
+        export function update(world, dt, inputs, api) {
+          api.state.ticks = (api.state.ticks || 0) + 1;
+        }
+      `),
+    ]);
+
+    const commitBase = await host.stageBatch({
+      batchId: 'b-base-28mb',
+      layers: [
+        { layerId: 'c1', version: 1, serverCode: c1.serverCode },
+        { layerId: 'c2', version: 1, serverCode: c2.serverCode },
+        { layerId: 'c3', version: 1, serverCode: c3.serverCode },
+        { layerId: 'c4', version: 1, serverCode: c4.serverCode },
+      ],
+    });
+    expect(commitBase.ok).toBe(true);
+
+    // Heavy staged setup (6 MB on top of 28 MB = 34 MB > 32 MB) must fail itself, never silently evict committed layers
+    const heavyRes = await host.stageBatch({
+      batchId: 'b-heavy-staged',
+      layers: [{ layerId: 'heavy-attacker', version: 1, serverCode: heavyStaged.serverCode }],
+    });
+    expect(heavyRes.ok).toBe(false);
+    expect(quarantined).toHaveLength(0);
+
+    const beforeTicks = Number(host.getSnapshot().world.state['c1']?.ticks ?? 0);
+    await waitFor(
+      () => Number(host.getSnapshot().world.state['c1']?.ticks ?? 0) > beforeTicks + 2,
+      2000,
+    );
+
+    // Add a 5th holder (2.8 MB -> ~31.5 MB total, leaving < 1 MB headroom), then drop an innocent layer -> evicts largest hoarder & commits drop!
+    const nearCapHolder = await compileLayerSource(`
+      const held = [];
+      export function setup() {
+        for (let i = 0; i < 28; i++) held.push('k'.repeat(100 * 1024) + String(i));
+      }
+    `);
+    const fillRes = await host.stageBatch({
+      batchId: 'b-fill-318',
+      layers: [{ layerId: 'c5', version: 1, serverCode: nearCapHolder.serverCode }],
+    });
+    expect(fillRes.ok).toBe(true);
+
+    const innocentRes = await host.stageBatch({
+      batchId: 'b-innocent-drop',
+      layers: [{ layerId: 'innocent-new', version: 1, serverCode: innocentDrop.serverCode }],
+    });
+    expect(innocentRes.ok).toBe(true);
+    expect(quarantined.length).toBeGreaterThanOrEqual(1);
+    expect(host.getSnapshot().layers.find((l) => l.layerId === 'innocent-new')?.status).toBe('active');
   });
 });

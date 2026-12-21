@@ -597,10 +597,13 @@ describe('QuickJsSandbox & worldReconciler', () => {
         }
       `);
 
-    const [h1, h2, h3, tiny] = await Promise.all([
-      makeHolder(14),
-      makeHolder(14),
-      makeHolder(14),
+    const [h1, h2, h3, h4, h5, h6, tiny] = await Promise.all([
+      makeHolder(6),
+      makeHolder(6),
+      makeHolder(6),
+      makeHolder(6),
+      makeHolder(6),
+      makeHolder(6),
       compileLayerSource(`
         export function update(world, dt, inputs, api) {
           api.state.ok = (api.state.ok || 0) + 1;
@@ -608,22 +611,22 @@ describe('QuickJsSandbox & worldReconciler', () => {
       `),
     ]);
 
-    sb.loadLayer('h1', h1.serverCode);
-    sb.loadLayer('h2', h2.serverCode);
-    sb.loadLayer('h3', h3.serverCode);
+    const holderIds = ['h1', 'h2', 'h3', 'h4', 'h5', 'h6'];
+    const holders = [h1, h2, h3, h4, h5, h6];
+    holders.forEach((h, i) => sb.loadLayer(holderIds[i], h.serverCode));
     sb.loadLayer('tiny', tiny.serverCode);
     sb.setWorldSnapshot(world);
 
     const evicted: string[] = [];
-    for (let tick = 0; tick < 16; tick++) {
-      for (const id of ['h1', 'h2', 'h3', 'tiny']) {
+    for (let tick = 0; tick < 8; tick++) {
+      for (const id of [...holderIds, 'tiny']) {
         const res = sb.runHook(id, 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 200 });
         if (res.oomEvictedLayerId) evicted.push(res.oomEvictedLayerId);
       }
     }
 
     expect(evicted.length).toBeGreaterThanOrEqual(1);
-    expect(evicted.every((id) => id === 'h1' || id === 'h2' || id === 'h3')).toBe(true);
+    expect(evicted.every((id) => holderIds.includes(id))).toBe(true);
     expect(sb.hasHook('tiny', 'update')).toBe(true);
     expect(sb.getAggregateMemoryBytes()).toBeLessThanOrEqual(32 * 1024 * 1024);
   });
