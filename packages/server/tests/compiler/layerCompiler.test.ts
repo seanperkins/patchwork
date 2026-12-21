@@ -211,6 +211,8 @@ describe('compileLayerSource — rejections', () => {
     ['non-literal Object.freeze meta', `export const meta = Object.freeze({ title: "SECRET", tags: [] }); export function render() {}`],
     ['computed meta title', `export const meta = { title: ["SEC", "RET"].join(""), tags: [] }; export function render() {}`],
     ['unsupported meta property', `export const meta = { title: "Ok", authorNote: "SECRET" }; export function render() {}`],
+    ['1000-deep member chain', `export function update(a) { return a${'.b'.repeat(1000)}; }`],
+    ['3500 chained unary +a', `export function update(a) { return ${'+'.repeat(3500)}a; }`],
   ];
 
   for (const [label, src] of rejectedCases) {

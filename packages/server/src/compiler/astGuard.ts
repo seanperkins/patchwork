@@ -394,7 +394,22 @@ export function stripJsComments(source: string): string {
   return result;
 }
 
+function wrapRangeError<T>(fn: () => T, label: string): T {
+  try {
+    return fn();
+  } catch (err) {
+    if (err instanceof RangeError) {
+      throw new LayerCompileError(`[${label}] AST nesting limit exceeded.`);
+    }
+    throw err;
+  }
+}
+
 export function runPreBundleGuard(source: string): PreBundleResult {
+  return wrapRangeError(() => runPreBundleGuardInner(source), 'pre-bundle');
+}
+
+function runPreBundleGuardInner(source: string): PreBundleResult {
   let ast: AnyNode;
   try {
     ast = acorn.parse(source, {
@@ -1208,16 +1223,19 @@ function checkPatternRefs(
 }
 
 export function runPostBundleGuard(esmCode: string, label: string): void {
-  let ast: AnyNode;
-  try {
-    ast = acorn.parse(esmCode, {
-      ecmaVersion: 2022,
-      sourceType: 'module',
-    }) as unknown as AnyNode;
-  } catch (err) {
-    throw new LayerCompileError(`[${label}] Post-bundle parse error: ${(err as Error).message}`);
-  }
-  checkNode(ast, createScope(null, true, false), label);
+  wrapRangeError(() => {
+    let ast: AnyNode;
+    try {
+      ast = acorn.parse(esmCode, {
+        ecmaVersion: 2022,
+        sourceType: 'module',
+      }) as unknown as AnyNode;
+    } catch (err) {
+      if (err instanceof RangeError) throw err;
+      throw new LayerCompileError(`[${label}] Post-bundle parse error: ${(err as Error).message}`);
+    }
+    checkNode(ast, createScope(null, true, false), label);
+  }, label);
 }
 
 function collectReferencedIds(node: unknown, out: Set<string>): void {
@@ -1250,10 +1268,11 @@ function collectReferencedIds(node: unknown, out: Set<string>): void {
 }
 
 export function extractClientSource(source: string): string {
-  const ast = acorn.parse(source, {
-    ecmaVersion: 2022,
-    sourceType: 'module',
-  }) as unknown as AnyNode;
+  return wrapRangeError(() => {
+    const ast = acorn.parse(source, {
+      ecmaVersion: 2022,
+      sourceType: 'module',
+    }) as unknown as AnyNode;
 
   interface DeclUnit {
     index: number;
@@ -1348,4 +1367,5 @@ export function extractClientSource(source: string): string {
     e.local === e.exported ? e.exported : `${e.local} as ${e.exported}`,
   );
   return `${ordered.map((u) => u.snippet).join('\n')}\nexport { ${exportSpecs.join(', ')} };\n`;
+  }, 'client-extract');
 }

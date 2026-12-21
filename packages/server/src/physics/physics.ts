@@ -16,6 +16,7 @@ import {
 import { getSeedSpawnPoint } from './seeds.js';
 
 const MAX_GRAVITY = 3000;
+const MAX_VELOCITY = 2500;
 const MAX_UPWARD_SPEED = 1200;
 const ARENA_ACCEL = 2200;
 const ARENA_DASH_IMPULSE = 680;
@@ -412,9 +413,9 @@ export function stepBasePhysics(
     }
 
     p.vy += effArena.gravity * dt;
-    p.vx *= effArena.drag;
+    p.vx = clamp(p.vx * effArena.drag, -MAX_VELOCITY, MAX_VELOCITY);
     if (applyVerticalDrag) {
-      p.vy *= effArena.drag;
+      p.vy = clamp(p.vy * effArena.drag, -MAX_VELOCITY, MAX_VELOCITY);
     } else {
       p.vy = clamp(p.vy, -MAX_UPWARD_SPEED, MAX_FALL_SPEED);
     }
