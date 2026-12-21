@@ -1,0 +1,413 @@
+import { describe, expect, it, afterEach } from 'vitest';
+import { compileLayerSource } from '../../src/compiler/index.js';
+import {
+  SAB_HEARTBEAT_SEQ,
+  SAB_WORKER_READY,
+  SimHost,
+  type SimQuarantineEvent,
+  type SimRecoveredEvent,
+} from '../../src/sim/index.js';
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 4000, stepMs = 15): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await sleep(stepMs);
+  }
+  throw new Error(`waitFor timed out after ${timeoutMs}ms`);
+}
+
+describe('SimHost & SimWorker', () => {
+  const hosts: SimHost[] = [];
+
+  function track(host: SimHost): SimHost {
+    hosts.push(host);
+    return host;
+  }
+
+  afterEach(async () => {
+    while (hosts.length > 0) {
+      await hosts.pop()?.terminate();
+    }
+  });
+
+  const defaultPlayers = [
+    { id: 'p1', name: 'Alice', color: '#f43f5e' },
+    { id: 'p2', name: 'Bob', color: '#38bdf8' },
+  ];
+
+  it('runs 30Hz ticks cleanly, advancing world.tick and SAB HEARTBEAT_SEQ', async () => {
+    const host = track(new SimHost());
+    let tickCount = 0;
+    host.onTick(() => {
+      tickCount += 1;
+    });
+
+    await host.start('arena', defaultPlayers);
+    const sab = host.getSabView();
+    expect(Atomics.load(sab, SAB_WORKER_READY)).toBe(1);
+
+    await waitFor(() => tickCount >= 5, 2000);
+    const snap = host.getSnapshot();
+    expect(snap.world.tick).toBeGreaterThanOrEqual(5);
+    expect(Atomics.load(sab, SAB_HEARTBEAT_SEQ)).toBeGreaterThanOrEqual(5);
+  });
+
+  it('quarantines older Layer 2 via SAB ACTIVE_LAYER_IDX on action-triggered stall (> 250ms) without killing Layer 4', async () => {
+    const host = track(
+      new SimHost({
+        hookTimeoutMs: 2000,
+        stallTimeoutMs: 250,
+        watchdogPollMs: 20,
+      }),
+    );
+
+    const quarantined: SimQuarantineEvent[] = [];
+    const recovered: SimRecoveredEvent[] = [];
+    host.onLayerQuarantined((e) => quarantined.push(e));
+    host.onRecovered((e) => recovered.push(e));
+
+    await host.start('arena', defaultPlayers);
+
+    const benign = await compileLayerSource(`
+      export function setup(world, api) {
+        api.state.setupRuns = (api.state.setupRuns || 0) + 1;
+      }
+      export function update(world, dt, inputs, api) {
+        api.state.ticks = (api.state.ticks || 0) + 1;
+      }
+    `);
+
+    const stallOnActionCjs = `
+      exports.setup = function(world, api) {
+        api.spawn({ kind: 'bad-orb', x: 300, y: 300, r: 10, color: '#f00' });
+      };
+      exports.update = function(world, dt, inputs, api) {
+        if (inputs && inputs['p1'] && inputs['p1'].action) {
+          while (true) {}
+        }
+      };
+    `;
+
+    const stage = await host.stageBatch({
+      batchId: 'b-stack',
+      layers: [
+        { layerId: 'layer-1', version: 1, serverCode: benign.serverCode },
+        { layerId: 'layer-2', version: 1, serverCode: stallOnActionCjs },
+        { layerId: 'layer-3', version: 1, serverCode: benign.serverCode },
+        { layerId: 'layer-4', version: 1, serverCode: benign.serverCode },
+      ],
+    });
+    expect(stage.ok).toBe(true);
+
+    const startTick = host.getSnapshot().world.tick;
+    await waitFor(() => host.getSnapshot().world.tick >= startTick + 4, 2000);
+
+    host.setInput('p1', {
+      up: false,
+      down: false,
+      left: false,
+      right: false,
+      jump: false,
+      action: true,
+      aimX: 600,
+      aimY: 375,
+      seq: 1,
+    });
+
+    await waitFor(() => recovered.length >= 1, 3000);
+
+    expect(quarantined.some((q) => q.layerId === 'layer-2')).toBe(true);
+    expect(recovered[0].quarantinedLayerId).toBe('layer-2');
+
+    const snapAfter = host.getSnapshot();
+    const l2 = snapAfter.layers.find((l) => l.layerId === 'layer-2');
+    const l4 = snapAfter.layers.find((l) => l.layerId === 'layer-4');
+    expect(l2?.status).toBe('quarantined');
+    expect(l2?.enabled).toBe(false);
+    expect(l4?.status).toBe('active');
+    expect(l4?.enabled).toBe(true);
+    expect(snapAfter.world.entities.some((e) => e.layerId === 'layer-2')).toBe(false);
+
+    const ticksBefore = Number(snapAfter.world.state['layer-4']?.ticks ?? 0);
+    await waitFor(
+      () => Number(host.getSnapshot().world.state['layer-4']?.ticks ?? 0) > ticksBefore + 2,
+      2000,
+    );
+  });
+
+  it('aborts uncommitted stageBatch when second setup() stalls (SAB range 100..129) without corrupting committed stack', async () => {
+    const host = track(
+      new SimHost({
+        hookTimeoutMs: 2000,
+        stallTimeoutMs: 250,
+        watchdogPollMs: 20,
+      }),
+    );
+
+    await host.start('arena', defaultPlayers);
+
+    const committedLayer = await compileLayerSource(`
+      export function setup(world, api) {
+        api.spawn({ kind: 'safe-gem', x: 400, y: 400, r: 12, color: '#10b981' });
+      }
+      export function update(world, dt, inputs, api) {
+        api.state.aliveTicks = (api.state.aliveTicks || 0) + 1;
+      }
+    `);
+
+    const commitRes = await host.stageBatch({
+      batchId: 'b-committed',
+      layers: [{ layerId: 'committed-1', version: 1, serverCode: committedLayer.serverCode }],
+    });
+    expect(commitRes.ok).toBe(true);
+
+    const firstStaged = await compileLayerSource(`
+      export function setup(world, api) {
+        api.spawn({ kind: 'uncommitted-temp', x: 200, y: 200, r: 10, color: '#fff' });
+      }
+    `);
+    const stallingSecondSetupCjs = `
+      exports.setup = function() {
+        while (true) {}
+      };
+    `;
+
+    const badBatch = await host.stageBatch({
+      batchId: 'b-stalled',
+      layers: [
+        { layerId: 'staged-ok', version: 1, serverCode: firstStaged.serverCode },
+        { layerId: 'staged-hang', version: 1, serverCode: stallingSecondSetupCjs },
+      ],
+    });
+    expect(badBatch.ok).toBe(false);
+
+    const snap = host.getSnapshot();
+    expect(snap.layers.map((l) => l.layerId)).toEqual(['committed-1']);
+    expect(snap.world.entities.some((e) => e.kind === 'safe-gem')).toBe(true);
+    expect(snap.world.entities.some((e) => e.kind === 'uncommitted-temp')).toBe(false);
+
+    const ticksBefore = Number(snap.world.state['committed-1']?.aliveTicks ?? 0);
+    await waitFor(
+      () => Number(host.getSnapshot().world.state['committed-1']?.aliveTicks ?? 0) > ticksBefore + 2,
+      2000,
+    );
+  });
+
+  it('pause() -> 400ms wait -> resume() triggers zero false watchdog respawns and preserves world + score', async () => {
+    const host = track(new SimHost({ stallTimeoutMs: 250, watchdogPollMs: 20 }));
+    const recovered: SimRecoveredEvent[] = [];
+    host.onRecovered((e) => recovered.push(e));
+
+    await host.start('arena', defaultPlayers);
+
+    const scorer = await compileLayerSource(`
+      export function setup(world, api) {
+        api.score('p1', 7);
+        api.state.marker = 'kept';
+      }
+    `);
+    const staged = await host.stageBatch({
+      batchId: 'b-score',
+      layers: [{ layerId: 'scorer', version: 1, serverCode: scorer.serverCode }],
+    });
+    expect(staged.ok).toBe(true);
+
+    await host.pause();
+    const sab = host.getSabView();
+    expect(Atomics.load(sab, SAB_WORKER_READY)).toBe(0);
+    const tickAtPause = host.getSnapshot().world.tick;
+
+    await sleep(400);
+    expect(recovered.length).toBe(0);
+    expect(host.getSnapshot().world.tick).toBe(tickAtPause);
+
+    await host.resume();
+    expect(Atomics.load(sab, SAB_WORKER_READY)).toBe(1);
+    await waitFor(() => host.getSnapshot().world.tick > tickAtPause + 3, 2000);
+
+    expect(recovered.length).toBe(0);
+    const snap = host.getSnapshot();
+    expect(snap.world.players['p1'].score).toBe(7);
+    expect(snap.world.state['scorer']).toEqual({ marker: 'kept' });
+  });
+
+  it('toggleLayer off/on, resetRound, and restoreCheckpoint maintain zero duplication and reconcile roster', async () => {
+    const host = track(new SimHost());
+    await host.start('arena', defaultPlayers);
+
+    const spawner = await compileLayerSource(`
+      export function setup(world, api) {
+        api.spawn({ kind: 'pillar', x: 500, y: 350, r: 15, color: '#eab308' });
+        api.state.setupCount = (api.state.setupCount || 0) + 1;
+      }
+      export function cleanup(world, api) {
+        api.state.cleaned = true;
+      }
+    `);
+
+    const staged = await host.stageBatch({
+      batchId: 'b-spawner',
+      layers: [{ layerId: 'spawner-1', version: 1, serverCode: spawner.serverCode }],
+    });
+    expect(staged.ok).toBe(true);
+    if (!staged.ok) return;
+    const preBatchCheckpoint = staged.checkpoint;
+
+    expect(host.getSnapshot().world.entities.filter((e) => e.kind === 'pillar')).toHaveLength(1);
+
+    const offRes = await host.toggleLayer('spawner-1', false);
+    expect(offRes.ok).toBe(true);
+    expect(host.getSnapshot().world.entities.filter((e) => e.kind === 'pillar')).toHaveLength(0);
+    expect(host.getSnapshot().world.state['spawner-1']).toBeUndefined();
+
+    const onRes = await host.toggleLayer('spawner-1', true);
+    expect(onRes.ok).toBe(true);
+    expect(host.getSnapshot().world.entities.filter((e) => e.kind === 'pillar')).toHaveLength(1);
+
+    await host.resetRound('arena', defaultPlayers);
+    const afterReset = host.getSnapshot();
+    expect(afterReset.world.entities.filter((e) => e.kind === 'pillar')).toHaveLength(1);
+    expect(afterReset.world.state['spawner-1']).toEqual({ setupCount: 1 });
+
+    await host.addPlayer({ id: 'p3', name: 'Carol', color: '#a855f7' });
+    await host.restoreCheckpoint(preBatchCheckpoint, ['p1', 'p3']);
+
+    const afterUndo = host.getSnapshot();
+    expect(afterUndo.layers).toHaveLength(0);
+    expect(afterUndo.world.entities.filter((e) => e.kind === 'pillar')).toHaveLength(0);
+    expect(Object.keys(afterUndo.world.players).sort()).toEqual(['p1', 'p3']);
+  });
+
+  it('caps repeated unattributed crashes at MAX_RESPAWNS = 3 within 30s and falls back cleanly to Turn 0 seed', async () => {
+    const host = track(
+      new SimHost({
+        maxRespawns: 3,
+        respawnWindowMs: 30_000,
+      }),
+    );
+    const recovered: SimRecoveredEvent[] = [];
+    host.onRecovered((e) => recovered.push(e));
+
+    await host.start('arena', defaultPlayers);
+
+    const layer = await compileLayerSource(`
+      export function setup(world, api) {
+        api.spawn({ kind: 'custom-crate', x: 600, y: 375, r: 15, color: '#22d3ee' });
+      }
+    `);
+    const staged = await host.stageBatch({
+      batchId: 'b-crate',
+      layers: [{ layerId: 'crate-layer', version: 1, serverCode: layer.serverCode }],
+    });
+    expect(staged.ok).toBe(true);
+
+    for (let i = 1; i <= 3; i++) {
+      host._terminateWorkerUnexpectedly();
+      await waitFor(() => recovered.length >= i, 3000);
+      const snap = host.getSnapshot();
+      expect(snap.layers[0]?.enabled).toBe(true);
+      expect(snap.world.entities.some((e) => e.kind === 'custom-crate')).toBe(true);
+    }
+
+    host._terminateWorkerUnexpectedly();
+    await waitFor(() => recovered.length >= 4, 3000);
+
+    const fallbackSnap = host.getSnapshot();
+    expect(fallbackSnap.layers.every((l) => !l.enabled && l.status === 'quarantined')).toBe(true);
+    expect(fallbackSnap.world.entities.some((e) => e.kind === 'custom-crate')).toBe(false);
+    expect(Object.keys(fallbackSnap.world.players).sort()).toEqual(['p1', 'p2']);
+    expect(recovered[3].message).toMatch(/seed|fallback/i);
+  });
+
+  it('supports live 50ms interrupt quarantine, replaceLayer in place, removeLayer, and replaceMatch', async () => {
+    const host = track(new SimHost());
+    const quarantined: SimQuarantineEvent[] = [];
+    host.onLayerQuarantined((e) => quarantined.push(e));
+
+    await host.start('arena', defaultPlayers);
+
+    const layerA = await compileLayerSource(`
+      export function setup(world, api) {
+        api.spawn({ kind: 'marker-a', x: 200, y: 200, r: 8, color: '#fff' });
+      }
+    `);
+    const layerB = await compileLayerSource(`
+      export function setup(world, api) {
+        api.spawn({ kind: 'marker-b', x: 300, y: 200, r: 8, color: '#0ff' });
+      }
+    `);
+    const layerC = await compileLayerSource(`
+      export function setup(world, api) {
+        api.spawn({ kind: 'marker-c', x: 400, y: 200, r: 8, color: '#f0f' });
+      }
+    `);
+
+    await host.stageBatch({
+      batchId: 'b-abc',
+      layers: [
+        { layerId: 'la', version: 1, serverCode: layerA.serverCode },
+        { layerId: 'lb', version: 1, serverCode: layerB.serverCode },
+        { layerId: 'lc', version: 1, serverCode: layerC.serverCode },
+      ],
+    });
+
+    // Replace middle layer lb -> version 2 in place
+    const layerBv2 = await compileLayerSource(`
+      export function setup(world, api) {
+        api.spawn({ kind: 'marker-b-v2', x: 320, y: 220, r: 10, color: '#0f0' });
+      }
+    `);
+    const repOk = await host.replaceLayer('lb', 2, layerBv2.serverCode);
+    expect(repOk.ok).toBe(true);
+    let snap = host.getSnapshot();
+    expect(snap.layers.map((l) => `${l.layerId}@${l.version}`)).toEqual(['la@1', 'lb@2', 'lc@1']);
+    expect(snap.world.entities.some((e) => e.kind === 'marker-b-v2')).toBe(true);
+    expect(snap.world.entities.some((e) => e.kind === 'marker-b')).toBe(false);
+
+    // Failed replaceLayer leaves lb@2 intact
+    const badReplace = await compileLayerSource(`
+      export function setup() {
+        throw new Error('replace failed');
+      }
+    `);
+    const repFail = await host.replaceLayer('lb', 3, badReplace.serverCode);
+    expect(repFail.ok).toBe(false);
+    snap = host.getSnapshot();
+    expect(snap.layers[1].version).toBe(2);
+    expect(snap.world.entities.some((e) => e.kind === 'marker-b-v2')).toBe(true);
+
+    // Live 50ms interrupt quarantines a spinning layer in-worker without killing worker
+    const spinLive = await host.stageBatch({
+      batchId: 'b-spin-live',
+      layers: [
+        {
+          layerId: 'l-spin-50',
+          version: 1,
+          serverCode: 'exports.update = function() { while (true) {} };',
+        },
+      ],
+    });
+    expect(spinLive.ok).toBe(true);
+    await waitFor(() => quarantined.some((q) => q.layerId === 'l-spin-50'), 2000);
+
+    // removeLayer removes layer cleanly
+    await host.removeLayer('l-spin-50');
+    expect(host.getSnapshot().layers.some((l) => l.layerId === 'l-spin-50')).toBe(false);
+
+    // replaceMatch swaps seed + layers cleanly
+    await host.replaceMatch(
+      'platformer',
+      [{ layerId: 'imported-1', version: 1, serverCode: layerA.serverCode, enabled: true }],
+      defaultPlayers,
+    );
+    const afterImport = host.getSnapshot();
+    expect(afterImport.world.arena.seedType).toBe('platformer');
+    expect(afterImport.layers.map((l) => l.layerId)).toEqual(['imported-1']);
+    expect(afterImport.world.entities.some((e) => e.kind === 'marker-a')).toBe(true);
+  });
+});

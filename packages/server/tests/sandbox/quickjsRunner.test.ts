@@ -1,0 +1,442 @@
+import { describe, expect, it, afterEach } from 'vitest';
+import { createSeedWorld } from '../../src/physics/index.js';
+import { compileLayerSource } from '../../src/compiler/index.js';
+import {
+  QuickJsSandbox,
+  reconcileHookResult,
+  CtxRecorder,
+  purgeLayerFromWorld,
+} from '../../src/sandbox/index.js';
+
+describe('CtxRecorder', () => {
+  it('records valid draw ops and rejects non-finite coordinates or > 1000 ops', () => {
+    const rec = new CtxRecorder();
+    rec.fillStyle = '#ff0000';
+    rec.beginPath();
+    rec.arc(100, 200, 25, 0, Math.PI * 2);
+    rec.fill();
+    expect(rec.nonFinite).toBe(false);
+    expect(rec.overflow).toBe(false);
+    expect(rec.ops.length).toBe(4);
+
+    const bad = new CtxRecorder();
+    bad.fillRect(10, Number.NaN, 50, 50);
+    expect(bad.nonFinite).toBe(true);
+
+    const big = new CtxRecorder();
+    for (let i = 0; i < 1005; i++) {
+      big.fillRect(i, 0, 1, 1);
+    }
+    expect(big.overflow).toBe(true);
+    expect(big.ops.length).toBe(1000);
+    expect(big.totalOps).toBe(1005);
+  });
+});
+
+describe('QuickJsSandbox & worldReconciler', () => {
+  const sandboxes: QuickJsSandbox[] = [];
+
+  async function makeSandbox(): Promise<QuickJsSandbox> {
+    const sb = await QuickJsSandbox.create();
+    sandboxes.push(sb);
+    return sb;
+  }
+
+  afterEach(() => {
+    while (sandboxes.length > 0) {
+      sandboxes.pop()?.dispose();
+    }
+  });
+
+  it('blocks Function.prototype / api.spawn["constr"+"uctor"] escape and eval inside QuickJS', async () => {
+    const sb = await makeSandbox();
+    const { world } = createSeedWorld('arena', [
+      { id: 'p1', name: 'SecretAlice', color: '#f00' },
+    ]);
+
+    // Raw CJS bypassing AST guard to prove QuickJS-WASM itself blocks dynamic code eval
+    const hostileCjs = `
+      exports.update = function(world, dt, inputs, api) {
+        const k = 'constr' + 'uctor';
+        const C = api.spawn[k];
+        const fn = C('return process');
+        fn();
+      };
+    `;
+    sb.loadLayer('hostile-1', hostileCjs);
+    sb.setWorldSnapshot(world);
+    const res = sb.runHook('hostile-1', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    expect(res.ok).toBe(false);
+    expect(res.error).toBeTruthy();
+
+    const hostileEvalCjs = `
+      exports.update = function() {
+        return eval('1 + 1');
+      };
+    `;
+    sb.loadLayer('hostile-eval', hostileEvalCjs);
+    const evalRes = sb.runHook('hostile-eval', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    expect(evalRes.ok).toBe(false);
+
+    const hostileAsyncCtor = `
+      exports.update = function() {
+        const AF = (async function(){})['constr'+'uctor'];
+        return AF('return 1')();
+      };
+    `;
+    sb.loadLayer('hostile-async', hostileAsyncCtor);
+    const asyncRes = sb.runHook('hostile-async', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    expect(asyncRes.ok).toBe(false);
+  });
+
+  it('enforces 32 MB memory cap on allocation bomb without crashing Node', async () => {
+    const sb = await makeSandbox();
+    const { world } = createSeedWorld('arena', [
+      { id: 'p1', name: 'Alice', color: '#f00' },
+    ]);
+
+    const bombCjs = `
+      exports.update = function() {
+        const arr = [];
+        for (let i = 0; i < 100000; i++) {
+          arr.push(new Array(1024).fill('x'.repeat(16)));
+        }
+      };
+    `;
+    sb.loadLayer('bomb', bombCjs);
+    sb.setWorldSnapshot(world);
+    const res = sb.runHook('bomb', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 250 });
+    expect(res.ok).toBe(false);
+    expect(res.error).toBeTruthy();
+
+    // Sandbox remains usable (or recovers cleanly) after OOM
+    sb.loadLayer('healthy', 'exports.update = function(w, dt, inp, api) { api.state.ok = true; };');
+    sb.setWorldSnapshot(world);
+    const healthyRes = sb.runHook('healthy', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    expect(healthyRes.ok).toBe(true);
+    expect(healthyRes.state?.ok).toBe(true);
+  });
+
+  it('interrupts while(true) within ~50ms', async () => {
+    const sb = await makeSandbox();
+    const { world } = createSeedWorld('arena', [
+      { id: 'p1', name: 'Alice', color: '#f00' },
+    ]);
+
+    sb.loadLayer('spin', 'exports.update = function() { while (true) {} };');
+    sb.setWorldSnapshot(world);
+    const t0 = performance.now();
+    const res = sb.runHook('spin', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    const elapsed = performance.now() - t0;
+
+    expect(res.ok).toBe(false);
+    expect(elapsed).toBeLessThan(250);
+  });
+
+  it('omits player.name inside QuickJS hooks', async () => {
+    const sb = await makeSandbox();
+    const { world, shellState } = createSeedWorld('arena', [
+      { id: 'p1', name: 'TopSecretName', color: '#f00' },
+    ]);
+
+    const compiled = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        const p = world.players['p1'];
+        api.state.hasNameKey = ('name' in p);
+        api.state.seenKeys = Object.keys(p);
+      }
+    `);
+
+    sb.loadLayer('peek', compiled.serverCode);
+    sb.setWorldSnapshot(world);
+    const hookRes = sb.runHook('peek', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    expect(hookRes.ok).toBe(true);
+    const rec = reconcileHookResult(world, shellState, 'peek', hookRes, false);
+    expect(rec.ok).toBe(true);
+    expect(world.state['peek']?.hasNameKey).toBe(false);
+    expect(world.players['p1'].name).toBe('TopSecretName');
+  });
+
+  it('discards direct writes to protected shell fields (score, hp, alive, arena, other layer state)', async () => {
+    const sb = await makeSandbox();
+    const { world, shellState } = createSeedWorld('arena', [
+      { id: 'p1', name: 'Alice', color: '#f00' },
+    ]);
+    world.state['other'] = { secret: 42 };
+    const origGravity = world.arena.gravity;
+
+    const compiled = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        const p = world.players['p1'];
+        p.score = 1e9;
+        p.hp = 0;
+        p.alive = false;
+        p.invulnTimer = 0;
+        p.respawnTimer = 999;
+        p.vx = 120;
+        world.arena.gravity = 99999;
+        world.players['injected'] = { id: 'injected', x: 0, y: 0 };
+        world.entities.push({ id: 'hacked', kind: 'x', x: 0, y: 0, vx: 0, vy: 0, r: 5, w: 0, h: 0, color: '#fff', angle: 0, ttl: null, ownerId: null, layerId: 'other', solid: false, data: {} });
+        if (world.state['other']) world.state['other'].secret = 0;
+        api.state.legit = 7;
+      }
+    `);
+
+    sb.loadLayer('cheater', compiled.serverCode);
+    sb.setWorldSnapshot(world);
+    const hookRes = sb.runHook('cheater', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    expect(hookRes.ok).toBe(true);
+
+    const rec = reconcileHookResult(world, shellState, 'cheater', hookRes, false);
+    expect(rec.ok).toBe(true);
+    expect(world.players['p1'].score).toBe(0);
+    expect(world.players['p1'].hp).toBe(100);
+    expect(world.players['p1'].alive).toBe(true);
+    expect(world.players['p1'].vx).toBe(120); // allowed direct mutation
+    expect(world.players['injected']).toBeUndefined();
+    expect(world.entities.length).toBe(0);
+    expect(world.arena.gravity).toBe(origGravity);
+    expect(world.state['other']).toEqual({ secret: 42 });
+    expect(world.state['cheater']).toEqual({ legit: 7 });
+  });
+
+  it('rejects and quarantines NaN/Infinity mutations without corrupting world', async () => {
+    const sb = await makeSandbox();
+    const { world, shellState } = createSeedWorld('arena', [
+      { id: 'p1', name: 'Alice', color: '#f00' },
+    ]);
+    const origX = world.players['p1'].x;
+
+    const compiled = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        world.players['p1'].x = Number.NaN;
+      }
+    `);
+
+    sb.loadLayer('nan-layer', compiled.serverCode);
+    sb.setWorldSnapshot(world);
+    const hookRes = sb.runHook('nan-layer', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    const rec = reconcileHookResult(world, shellState, 'nan-layer', hookRes, false);
+    expect(rec.ok).toBe(false);
+    expect(world.players['p1'].x).toBe(origX);
+  });
+
+  it('enforces api.score +-10/sec and api.damage <=50/hit, <=80/sec, and respects invulnTimer', async () => {
+    const sb = await makeSandbox();
+    const { world, shellState } = createSeedWorld('arena', [
+      { id: 'p1', name: 'Alice', color: '#f00' },
+    ]);
+
+    const compiled = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.score('p1', 50);
+        api.score('p1', 50);
+        api.damage('p1', 999);
+        api.damage('p1', 999);
+      }
+    `);
+    sb.loadLayer('rates', compiled.serverCode);
+
+    // While invulnTimer > 0, damage is ignored; score clamped to +10/sec
+    sb.setWorldSnapshot(world);
+    const r1 = sb.runHook('rates', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    const rec1 = reconcileHookResult(world, shellState, 'rates', r1, false);
+    expect(rec1.ok).toBe(true);
+    expect(world.players['p1'].score).toBe(10);
+    expect(world.players['p1'].hp).toBe(100);
+
+    // Remove invulnTimer -> first hit clamped to 50, second hit capped to remaining 30 (80/sec total)
+    world.players['p1'].invulnTimer = 0;
+    sb.setWorldSnapshot(world);
+    const r2 = sb.runHook('rates', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    const rec2 = reconcileHookResult(world, shellState, 'rates', r2, false);
+    expect(rec2.ok).toBe(true);
+    expect(world.players['p1'].score).toBe(10); // still inside 1s window
+    expect(world.players['p1'].hp).toBe(20); // 100 - 80 = 20
+    expect(world.players['p1'].alive).toBe(true);
+
+    // Advance 1.1s -> window resets, next hit eliminates player
+    world.time += 1.1;
+    sb.setWorldSnapshot(world);
+    const r3 = sb.runHook('rates', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    const rec3 = reconcileHookResult(world, shellState, 'rates', r3, false);
+    expect(rec3.ok).toBe(true);
+    expect(world.players['p1'].score).toBe(20);
+    expect(world.players['p1'].hp).toBe(0);
+    expect(world.players['p1'].alive).toBe(false);
+    expect(world.players['p1'].respawnTimer).toBe(2.5);
+    expect(world.events.some((e) => e.type === 'eliminated')).toBe(true);
+  });
+
+  it('strips __proto__ keys and fails cleanly on deep nesting (> 64)', async () => {
+    const sb = await makeSandbox();
+    const { world, shellState } = createSeedWorld('arena', [
+      { id: 'p1', name: 'Alice', color: '#f00' },
+    ]);
+
+    const protoCjs = `
+      exports.update = function(world, dt, inputs, api) {
+        api.state = JSON.parse('{"__proto__":{"polluted":true},"safe":123}');
+      };
+    `;
+    sb.loadLayer('proto', protoCjs);
+    sb.setWorldSnapshot(world);
+    const res1 = sb.runHook('proto', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    const rec1 = reconcileHookResult(world, shellState, 'proto', res1, false);
+    expect(rec1.ok).toBe(true);
+    expect(world.state['proto']).toEqual({ safe: 123 });
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+
+    // Deep nesting > 64 triggers RangeError in stripProtoKeys -> cleanly fails without crashing
+    const deepCjs = `
+      exports.update = function(world, dt, inputs, api) {
+        let obj = { leaf: 1 };
+        for (let i = 0; i < 80; i++) obj = { nested: obj };
+        api.state.deep = obj;
+      };
+    `;
+    sb.loadLayer('deep', deepCjs);
+    sb.setWorldSnapshot(world);
+    const res2 = sb.runHook('deep', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    const rec2 = reconcileHookResult(world, shellState, 'deep', res2, false);
+    expect(rec2.ok).toBe(false);
+    expect(rec2.error).toMatch(/depth|nesting/i);
+  });
+
+  it('runs renderTestCode in QuickJS against CtxRecorder and enforces 1000 op limit', async () => {
+    const sb = await makeSandbox();
+    const { world } = createSeedWorld('arena', [
+      { id: 'p1', name: 'Alice', color: '#f00' },
+    ]);
+
+    const goodCompiled = await compileLayerSource(`
+      export function renderBg(ctx, world, local, api) {
+        ctx.fillStyle = '#112233';
+        ctx.fillRect(0, 0, world.arena.width, world.arena.height);
+      }
+      export function render(ctx, world, local, api) {
+        api.drawCircle(ctx, 100, 100, 20, '#ffaa00');
+      }
+    `);
+    const okRes = sb.runRenderTest(goodCompiled.renderTestCode, world, 'good-render', 50);
+    expect(okRes.ok).toBe(true);
+    expect(okRes.opsCount).toBeGreaterThan(0);
+    expect(okRes.opsCount).toBeLessThanOrEqual(1000);
+
+    const floodCompiled = await compileLayerSource(`
+      export function render(ctx) {
+        for (let i = 0; i < 1200; i++) {
+          ctx.fillRect(i, 0, 2, 2);
+        }
+      }
+    `);
+    const floodRes = sb.runRenderTest(floodCompiled.renderTestCode, world, 'flood-render', 50);
+    expect(floodRes.ok).toBe(false);
+    expect(floodRes.opsCount).toBeGreaterThan(1000);
+  });
+
+  it('purgeLayerFromWorld removes entities, surfaces, hud, state, and mods by layerId', async () => {
+    const sb = await makeSandbox();
+    const { world, shellState } = createSeedWorld('arena', [
+      { id: 'p1', name: 'Alice', color: '#f00' },
+    ]);
+    const compiled = await compileLayerSource(`
+      export function setup(world, api) {
+        api.spawn({ kind: 'orb', x: 100, y: 100, r: 10, color: '#0ff' });
+        api.addSurface({ x: 10, y: 10, w: 50, h: 50, kind: 'zone', color: '#0f0' });
+        api.setHud('status', 'Active!', '#fff', 'top');
+        api.setArenaMod({ gravity: 500 });
+        api.setPlayerMod('p1', { speedMult: 2 });
+        api.state.count = 5;
+      }
+    `);
+    sb.loadLayer('l1', compiled.serverCode);
+    sb.setWorldSnapshot(world);
+    const res = sb.runHook('l1', 'setup', { timeoutMs: 50 });
+    expect(reconcileHookResult(world, shellState, 'l1', res, false).ok).toBe(true);
+
+    expect(world.entities.some((e) => e.layerId === 'l1')).toBe(true);
+    expect(world.surfaces.some((s) => s.layerId === 'l1')).toBe(true);
+    expect(world.hud.some((h) => h.layerId === 'l1')).toBe(true);
+    expect(world.state['l1']).toEqual({ count: 5 });
+    expect(shellState.layerMods.arenaMods['l1']).toBeDefined();
+
+    purgeLayerFromWorld(world, shellState, 'l1');
+
+    expect(world.entities.some((e) => e.layerId === 'l1')).toBe(false);
+    expect(world.surfaces.some((s) => s.layerId === 'l1')).toBe(false);
+    expect(world.hud.some((h) => h.layerId === 'l1')).toBe(false);
+    expect(world.state['l1']).toBeUndefined();
+    expect(shellState.layerMods.arenaMods['l1']).toBeUndefined();
+    expect(shellState.layerMods.playerMods['l1']).toBeUndefined();
+  });
+
+  it('reconciles beforeMove input edits, cues caps, HUD quotas, banner cooldown, and reversible arena bg mod', async () => {
+    const sb = await makeSandbox();
+    const { world, shellState } = createSeedWorld('arena', [
+      { id: 'p1', name: 'Alice', color: '#f00' },
+    ]);
+    const origBg = world.arena.bg;
+    world.players['p1'].hp = 60;
+
+    const compiled = await compileLayerSource(`
+      export function beforeMove(world, dt, inputs, api) {
+        if (inputs['p1']) {
+          const origLeft = inputs['p1'].left;
+          inputs['p1'].left = inputs['p1'].right;
+          inputs['p1'].right = origLeft;
+        }
+      }
+      export function update(world, dt, inputs, api) {
+        api.setArenaMod({ bg: '#450a0a', drag: 0.2, gravity: 99999 });
+        api.setPlayerMod('p1', { speedMult: 10, radiusMult: 0.1 });
+        api.heal('p1', 100);
+        api.setHud('h1', 'First', '#fff', 'top');
+        api.setHud('h2', 'Second', '#fff', 'left');
+        api.setHud('h3', 'DroppedOverPerLayerCap', '#fff', 'right');
+        api.banner('Hello World!', '#facc15');
+        api.banner('BlockedByCooldown', '#facc15');
+        api.shake(100, 5000);
+        for (let i = 0; i < 12; i++) {
+          api.sfx('boing');
+          api.particles(100, 100, { count: 100, color: '#fff' });
+        }
+        const near = api.playersInRadius(world.players['p1'].x, world.players['p1'].y, 50);
+        api.state.nearCount = near.length;
+        api.state.rand = api.random();
+      }
+    `);
+
+    sb.loadLayer('caps-layer', compiled.serverCode);
+    sb.setWorldSnapshot(world, 12345);
+
+    const tickInputs = {
+      p1: { up: false, down: false, left: true, right: false, jump: false, action: false, aimX: 0, aimY: 0, seq: 1 },
+    };
+    const bmRes = sb.runHook('caps-layer', 'beforeMove', { dt: 1 / 30, inputs: tickInputs, timeoutMs: 50 });
+    expect(reconcileHookResult(world, shellState, 'caps-layer', bmRes, false, tickInputs).ok).toBe(true);
+    expect(tickInputs.p1.left).toBe(false);
+    expect(tickInputs.p1.right).toBe(true);
+
+    const upRes = sb.runHook('caps-layer', 'update', { dt: 1 / 30, inputs: tickInputs, timeoutMs: 50 });
+    const rec = reconcileHookResult(world, shellState, 'caps-layer', upRes, false);
+    expect(rec.ok).toBe(true);
+    expect(world.arena.bg).toBe('#450a0a');
+    expect(shellState.layerMods.arenaMods['caps-layer'].gravity).toBe(3000);
+    expect(shellState.layerMods.arenaMods['caps-layer'].drag).toBe(0.5);
+    expect(shellState.layerMods.playerMods['caps-layer']['p1'].speedMult).toBe(3);
+    expect(shellState.layerMods.playerMods['caps-layer']['p1'].radiusMult).toBe(0.4);
+    expect(world.players['p1'].hp).toBe(100);
+    expect(world.hud.filter((h) => h.layerId === 'caps-layer')).toHaveLength(2);
+    expect(rec.cues.banners).toHaveLength(1);
+    expect(rec.cues.shake).toEqual({ intensity: 25, ms: 1000 });
+    expect(rec.cues.sfx).toHaveLength(8);
+    expect(rec.cues.particles).toHaveLength(6);
+    expect(rec.cues.particles[0].count).toBe(30);
+    expect(world.state['caps-layer'].nearCount).toBe(1);
+    expect(typeof world.state['caps-layer'].rand).toBe('number');
+
+    purgeLayerFromWorld(world, shellState, 'caps-layer');
+    expect(world.arena.bg).toBe(origBg);
+  });
+});

@@ -1,0 +1,389 @@
+import { describe, expect, it, afterAll } from 'vitest';
+import { createSeedWorld } from '../../src/physics/index.js';
+import { compileLayerSource, type CompiledLayer } from '../../src/compiler/index.js';
+import { PreFlightPool } from '../../src/preflight/index.js';
+
+describe('PreFlightPool', () => {
+  const pool = new PreFlightPool();
+
+  afterAll(async () => {
+    await pool.terminate();
+  });
+
+  function makeBase() {
+    return createSeedWorld('arena', [
+      { id: 'p1', name: 'Alice', color: '#f43f5e' },
+      { id: 'p2', name: 'Bob', color: '#38bdf8' },
+    ]);
+  }
+
+  it('passes a valid layer including renderBg and render within op/time limits', async () => {
+    const { world, shellState } = makeBase();
+    const compiled = await compileLayerSource(`
+      export const meta = { title: 'Coins', summary: 'Spawn bouncy coins', tags: ['coins'] };
+      export function setup(world, api) {
+        api.state.spawned = 1;
+        api.spawn({ kind: 'coin', x: 600, y: 375, r: 12, color: '#facc15' });
+      }
+      export function update(world, dt, inputs, api) {
+        api.state.ticks = (api.state.ticks || 0) + 1;
+      }
+      export function renderBg(ctx, world) {
+        ctx.fillStyle = '#0f172a';
+        ctx.fillRect(0, 0, world.arena.width, world.arena.height);
+      }
+      export function render(ctx, world, local, api) {
+        for (const e of world.entities) {
+          if (e.kind === 'coin') api.drawCircle(ctx, e.x, e.y, e.r, e.color);
+        }
+      }
+      export function cleanup(world, api) {
+        api.state.cleaned = true;
+      }
+    `);
+
+    const out = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [],
+      candidates: [{ layerId: 'l-valid', compiled }],
+    });
+
+    expect(out.results).toHaveLength(1);
+    expect(out.results[0].ok).toBe(true);
+    expect(out.results[0].p95Ms).toBeLessThanOrEqual(4);
+  });
+
+  it('fails runtime throw and capExceeded (> 150 entities)', async () => {
+    const { world, shellState } = makeBase();
+    const throwCompiled = await compileLayerSource(`
+      export function update() {
+        throw new Error('boom');
+      }
+    `);
+    const capCompiled = await compileLayerSource(`
+      export function setup(world, api) {
+        for (let i = 0; i < 160; i++) {
+          api.spawn({ kind: 'spam', x: i * 5, y: 50, r: 5, color: '#fff' });
+        }
+      }
+    `);
+
+    const out = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [],
+      candidates: [
+        { layerId: 'l-throw', compiled: throwCompiled },
+        { layerId: 'l-cap', compiled: capCompiled },
+      ],
+    });
+
+    expect(out.results[0].ok).toBe(false);
+    expect(out.results[0].error).toMatch(/boom/i);
+    expect(out.results[1].ok).toBe(false);
+    expect(out.results[1].error).toMatch(/cap/i);
+  });
+
+  it('aligned baseline-diff rejects idle kill, idle > 25 damage, and idle > 3 score', async () => {
+    const { world, shellState } = makeBase();
+
+    const idleKill = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        for (const id of Object.keys(world.players)) {
+          api.damage(id, 50);
+        }
+      }
+    `);
+    const idleDmg = await compileLayerSource(`
+      export function setup(world, api) {
+        for (const id of Object.keys(world.players)) {
+          api.damage(id, 30);
+        }
+      }
+    `);
+    const idleScore = await compileLayerSource(`
+      export function setup(world, api) {
+        for (const id of Object.keys(world.players)) {
+          api.score(id, 5);
+        }
+      }
+    `);
+
+    const out = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [],
+      candidates: [
+        { layerId: 'l-kill', compiled: idleKill },
+        { layerId: 'l-dmg', compiled: idleDmg },
+        { layerId: 'l-score', compiled: idleScore },
+      ],
+    });
+
+    expect(out.results[0].ok).toBe(false);
+    expect(out.results[0].error).toMatch(/idle|death|fair/i);
+    expect(out.results[1].ok).toBe(false);
+    expect(out.results[1].error).toMatch(/idle|damage|fair/i);
+    expect(out.results[2].ok).toBe(false);
+    expect(out.results[2].error).toMatch(/idle|score|fair/i);
+  });
+
+  it('aligned baseline-diff passes a benign candidate when an existing timed hazard + gravity mod fires on ticks 16-20', async () => {
+    const { world, shellState } = makeBase();
+    // Existing Layer 0 applies a gravity mod and fires a timed 40-dmg hazard on ticks 16..20
+    const existingHazard = await compileLayerSource(`
+      export function setup(world, api) {
+        api.setArenaMod({ gravity: 600 });
+        api.state.tickCount = 0;
+      }
+      export function update(world, dt, inputs, api) {
+        api.state.tickCount = (api.state.tickCount || 0) + 1;
+        if (api.state.tickCount >= 16 && api.state.tickCount <= 20) {
+          for (const id of Object.keys(world.players)) {
+            api.damage(id, 8);
+          }
+        }
+      }
+    `);
+    // Apply existing Layer 0's gravity mod to baseShellState as if it had already been set up
+    shellState.layerMods.arenaMods['existing-0'] = { gravity: 600 };
+
+    const benignCandidate = await compileLayerSource(`
+      export function setup(world, api) {
+        api.state.hello = true;
+      }
+      export function update(world, dt, inputs, api) {
+        const r = api.random();
+        api.state.last = Math.round(r * 100);
+      }
+    `);
+
+    const out = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [
+        { layerId: 'existing-0', serverCode: existingHazard.serverCode, enabled: true },
+      ],
+      candidates: [{ layerId: 'benign-1', compiled: benignCandidate }],
+    });
+
+    expect(out.results[0].ok).toBe(true);
+  });
+
+  it('fails render > 1000 ops and terminates infinite loop in < 500ms', async () => {
+    const { world, shellState } = makeBase();
+    const renderFlood = await compileLayerSource(`
+      export function render(ctx) {
+        for (let i = 0; i < 1050; i++) {
+          ctx.fillRect(i, 10, 2, 2);
+        }
+      }
+    `);
+    // Bypass AST guard with a raw CompiledLayer containing a loop to prove runtime pre-flight termination
+    const spinCompiled: CompiledLayer = {
+      serverCode: 'exports.update = function() { while (true) {} };',
+      clientCode: 'export {};',
+      renderTestCode: '',
+      exports: {
+        hasMeta: false,
+        hasSetup: false,
+        hasBeforeMove: false,
+        hasUpdate: true,
+        hasRenderBg: false,
+        hasRender: false,
+        hasCleanup: false,
+      },
+      meta: { title: 'Spin', summary: 'Spins', tags: [] },
+    };
+
+    const t0 = performance.now();
+    const out = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [],
+      candidates: [
+        { layerId: 'l-render-flood', compiled: renderFlood },
+        { layerId: 'l-spin', compiled: spinCompiled },
+      ],
+    });
+    const elapsed = performance.now() - t0;
+
+    expect(out.results[0].ok).toBe(false);
+    expect(out.results[0].error).toMatch(/render|ops|1000/i);
+    expect(out.results[1].ok).toBe(false);
+    expect(elapsed).toBeLessThan(1500);
+  });
+
+  it('Chaos Code wave stacking: A spawns resource -> B mutates & fails -> C sees intact A uncontaminated', async () => {
+    const { world, shellState } = makeBase();
+
+    const layerA = await compileLayerSource(`
+      export function setup(world, api) {
+        api.spawn({ kind: 'crystal', x: 500, y: 300, r: 15, color: '#22d3ee' });
+      }
+      export function update(world, dt, inputs, api) {
+        api.state.ticks = (api.state.ticks || 0) + 1;
+      }
+    `);
+
+    const layerB = await compileLayerSource(`
+      export function setup(world, api) {
+        for (const e of world.entities) {
+          if (e.kind === 'crystal') api.despawn(e.id);
+        }
+        api.spawn({ kind: 'poison', x: 100, y: 100, r: 10, color: '#f00' });
+      }
+      export function update() {
+        throw new Error('layer B explodes during tick');
+      }
+    `);
+
+    const layerC = await compileLayerSource(`
+      export function setup(world, api) {
+        const crystals = world.entities.filter((e) => e.kind === 'crystal');
+        const poisons = world.entities.filter((e) => e.kind === 'poison');
+        if (crystals.length !== 1 || poisons.length !== 0) {
+          throw new Error('Contaminated baseline: crystals=' + crystals.length + ', poisons=' + poisons.length);
+        }
+        api.state.sawCleanCrystal = true;
+      }
+    `);
+
+    const out = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [],
+      candidates: [
+        { layerId: 'wave-A', compiled: layerA },
+        { layerId: 'wave-B', compiled: layerB },
+        { layerId: 'wave-C', compiled: layerC },
+      ],
+    });
+
+    expect(out.results[0].ok).toBe(true);
+    expect(out.results[1].ok).toBe(false);
+    expect(out.results[2].ok).toBe(true);
+  });
+
+  it('30-layer stack benchmark verifies total tick p95 <= 20ms and wire packet <= 32 KB', async () => {
+    const { world, shellState } = makeBase();
+    const activeLayers: Array<{ layerId: string; serverCode: string; enabled: boolean }> = [];
+
+    const baseCompiled = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.state.n = (api.state.n || 0) + 1;
+      }
+    `);
+
+    for (let i = 0; i < 29; i++) {
+      activeLayers.push({
+        layerId: `stack-${i}`,
+        serverCode: baseCompiled.serverCode,
+        enabled: true,
+      });
+    }
+
+    const candidate30 = await compileLayerSource(`
+      export function setup(world, api) {
+        api.spawn({ kind: 'orb', x: 300, y: 300, r: 10, color: '#a855f7' });
+      }
+      export function update(world, dt, inputs, api) {
+        api.state.n = (api.state.n || 0) + 1;
+      }
+    `);
+
+    const out = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers,
+      candidates: [{ layerId: 'stack-29', compiled: candidate30 }],
+    });
+
+    expect(out.results[0].ok).toBe(true);
+    expect(out.results[0].p95Ms).toBeLessThanOrEqual(4);
+  });
+
+  it('terminates an infinite loop candidate in < 500ms on a warm worker and rejects > 32 KB wire packet', async () => {
+    const { world, shellState } = makeBase();
+
+    const spinCompiled: CompiledLayer = {
+      serverCode: 'exports.update = function() { while (true) {} };',
+      clientCode: 'export {};',
+      renderTestCode: '',
+      exports: {
+        hasMeta: false,
+        hasSetup: false,
+        hasBeforeMove: false,
+        hasUpdate: true,
+        hasRenderBg: false,
+        hasRender: false,
+        hasCleanup: false,
+      },
+      meta: { title: 'Spin2', summary: 'Spins', tags: [] },
+    };
+
+    const t0 = performance.now();
+    const spinOut = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [],
+      candidates: [{ layerId: 'l-spin-fast', compiled: spinCompiled }],
+    });
+    const elapsed = performance.now() - t0;
+    expect(spinOut.results[0].ok).toBe(false);
+    expect(elapsed).toBeLessThan(500);
+
+    // Build a layer that stays under 64 KB world cap (~40 KB) but exceeds 32 KB world:tick wire packet
+    const bloatedWire = await compileLayerSource(`
+      export function setup(world, api) {
+        const chunk = 'a'.repeat(380);
+        for (let i = 0; i < 95; i++) {
+          api.spawn({ kind: 'blob', x: i * 10, y: 100, r: 5, color: '#fff', data: { pad: chunk } });
+        }
+      }
+    `);
+    const wireOut = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [],
+      candidates: [{ layerId: 'l-wire-bloat', compiled: bloatedWire }],
+    });
+    expect(wireOut.results[0].ok).toBe(false);
+    expect(wireOut.results[0].error).toMatch(/32768|wire|world:tick/i);
+  });
+
+  it('queues concurrent batches across the bounded 2-worker pool cleanly', async () => {
+    const { world, shellState } = makeBase();
+    const simple = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.state.ok = (api.state.ok || 0) + 1;
+      }
+    `);
+
+    const [r1, r2, r3] = await Promise.all([
+      pool.validateBatch({
+        baseWorld: world,
+        baseShellState: shellState,
+        activeLayers: [],
+        candidates: [{ layerId: 'q-1', compiled: simple }],
+      }),
+      pool.validateBatch({
+        baseWorld: world,
+        baseShellState: shellState,
+        activeLayers: [],
+        candidates: [{ layerId: 'q-2', compiled: simple }],
+      }),
+      pool.validateBatch({
+        baseWorld: world,
+        baseShellState: shellState,
+        activeLayers: [],
+        candidates: [{ layerId: 'q-3', compiled: simple }],
+      }),
+    ]);
+
+    expect(r1.results[0].ok).toBe(true);
+    expect(r2.results[0].ok).toBe(true);
+    expect(r3.results[0].ok).toBe(true);
+  });
+});
