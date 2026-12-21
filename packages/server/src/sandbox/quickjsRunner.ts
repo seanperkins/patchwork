@@ -552,9 +552,22 @@ interface LayerIsolate {
   syncedRngGeneration: number;
 }
 
-function formatErrorHandle(vm: QuickJSContext, errHandle: QuickJSHandle): string {
+function formatErrorHandle(
+  runtime: QuickJSRuntime,
+  vm: QuickJSContext,
+  errHandle: QuickJSHandle,
+): string {
   try {
-    const dumped = vm.dump(errHandle);
+    if (vm.typeof(errHandle) === 'string') {
+      return vm.getString(errHandle);
+    }
+    const { result: dumped, interrupted, memoryLimitExceeded } = withRuntimeInterrupt(
+      runtime,
+      25,
+      () => vm.dump(errHandle),
+    );
+    if (interrupted) return 'QuickJS execution error (error formatting interrupted)';
+    if (memoryLimitExceeded) return 'InternalError: out of memory (exceeded 32 MB memory limit)';
     if (dumped && typeof dumped === 'object' && 'message' in dumped) {
       const name = 'name' in dumped ? String((dumped as { name?: unknown }).name) : 'Error';
       const message = String((dumped as { message?: unknown }).message);
@@ -576,12 +589,16 @@ function withRuntimeInterrupt<T>(
   runtime: QuickJSRuntime,
   timeoutMs: number,
   fn: () => T,
-): { result: T; memoryLimitExceeded: boolean } {
+): { result: T; interrupted: boolean; memoryLimitExceeded: boolean } {
   const deadline = Date.now() + Math.max(1, timeoutMs);
   let ticks = 0;
+  let interrupted = false;
   let memoryLimitExceeded = false;
   runtime.setInterruptHandler(() => {
-    if (Date.now() > deadline) return true;
+    if (Date.now() > deadline) {
+      interrupted = true;
+      return true;
+    }
     ticks += 1;
     if (ticks % 2 === 1 && checkMemoryUsageExceeded(runtime)) {
       memoryLimitExceeded = true;
@@ -590,7 +607,7 @@ function withRuntimeInterrupt<T>(
     return false;
   });
   try {
-    return { result: fn(), memoryLimitExceeded };
+    return { result: fn(), interrupted, memoryLimitExceeded };
   } finally {
     runtime.removeInterruptHandler();
   }
@@ -635,7 +652,7 @@ export class QuickJsSandbox {
     try {
       const harnessRes = vm.evalCode(BOOTSTRAP_HARNESS_JS, 'patchwork-harness.js');
       if (harnessRes.error) {
-        const msg = formatErrorHandle(vm, harnessRes.error);
+        const msg = formatErrorHandle(runtime, vm, harnessRes.error);
         harnessRes.error.dispose();
         throw new Error(`Failed to bootstrap QuickJS harness: ${msg}`);
       }
@@ -647,7 +664,7 @@ export class QuickJsSandbox {
 
       const hardenRes = vm.evalCode(HARDEN_REALM_JS, 'patchwork-harden.js');
       if (hardenRes.error) {
-        const msg = formatErrorHandle(vm, hardenRes.error);
+        const msg = formatErrorHandle(runtime, vm, hardenRes.error);
         hardenRes.error.dispose();
         throw new Error(`Failed to harden QuickJS realm: ${msg}`);
       }
@@ -694,7 +711,7 @@ export class QuickJsSandbox {
       );
 
       if (evalRes.error) {
-        const rawMsg = formatErrorHandle(iso.vm, evalRes.error);
+        const rawMsg = formatErrorHandle(iso.runtime, iso.vm, evalRes.error);
         evalRes.error.dispose();
         throw new Error(
           memoryLimitExceeded
@@ -711,7 +728,7 @@ export class QuickJsSandbox {
       exportsHandle = undefined;
 
       if (regRes.error) {
-        const msg = formatErrorHandle(iso.vm, regRes.error);
+        const msg = formatErrorHandle(iso.runtime, iso.vm, regRes.error);
         regRes.error.dispose();
         throw new Error(msg);
       }
@@ -781,7 +798,7 @@ export class QuickJsSandbox {
           ),
       );
       if (res.error) {
-        const rawMsg = formatErrorHandle(iso.vm, res.error);
+        const rawMsg = formatErrorHandle(iso.runtime, iso.vm, res.error);
         res.error.dispose();
         throw new Error(
           memoryLimitExceeded
@@ -863,7 +880,7 @@ export class QuickJsSandbox {
       const durationMs = performance.now() - t0;
 
       if (res.error) {
-        const rawMsg = formatErrorHandle(iso.vm, res.error);
+        const rawMsg = formatErrorHandle(iso.runtime, iso.vm, res.error);
         res.error.dispose();
         const msg = memoryLimitExceeded
           ? 'InternalError: out of memory (exceeded 32 MB memory limit)'
@@ -943,7 +960,7 @@ export class QuickJsSandbox {
     try {
       const renderRes = vm.evalCode(RENDER_HARNESS_JS, 'patchwork-render-harness.js');
       if (renderRes.error) {
-        const msg = formatErrorHandle(vm, renderRes.error);
+        const msg = formatErrorHandle(runtime, vm, renderRes.error);
         renderRes.error.dispose();
         return { ok: false, opsCount: 0, durationMs: 0, error: msg };
       }
@@ -951,7 +968,7 @@ export class QuickJsSandbox {
 
       const hardenRes = vm.evalCode(HARDEN_REALM_JS, 'patchwork-harden.js');
       if (hardenRes.error) {
-        const msg = formatErrorHandle(vm, hardenRes.error);
+        const msg = formatErrorHandle(runtime, vm, hardenRes.error);
         hardenRes.error.dispose();
         return { ok: false, opsCount: 0, durationMs: 0, error: msg };
       }
@@ -970,7 +987,7 @@ export class QuickJsSandbox {
         () => vm.evalCode(wrapped, `render:${layerId}.cjs`),
       );
       if (loadRes.error) {
-        const rawMsg = formatErrorHandle(vm, loadRes.error);
+        const rawMsg = formatErrorHandle(runtime, vm, loadRes.error);
         loadRes.error.dispose();
         const msg = loadOom
           ? 'InternalError: out of memory (exceeded 32 MB memory limit)'
@@ -1001,7 +1018,7 @@ export class QuickJsSandbox {
       const durationMs = performance.now() - t0;
 
       if (callRes.error) {
-        const rawMsg = formatErrorHandle(vm, callRes.error);
+        const rawMsg = formatErrorHandle(runtime, vm, callRes.error);
         callRes.error.dispose();
         const msg = memoryLimitExceeded
           ? 'InternalError: out of memory (exceeded 32 MB memory limit)'

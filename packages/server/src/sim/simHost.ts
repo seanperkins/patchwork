@@ -342,6 +342,91 @@ export class SimHost {
     await w.terminate();
   }
 
+  private recordRespawnAndCheckCap(): boolean {
+    const now = Date.now();
+    while (
+      this.respawnTimestamps.length > 0 &&
+      now - this.respawnTimestamps[0] > this.respawnWindowMs
+    ) {
+      this.respawnTimestamps.shift();
+    }
+    const exceeded = this.respawnTimestamps.length >= this.maxRespawns;
+    this.respawnTimestamps.push(now);
+    return exceeded;
+  }
+
+  private resetToTurn0Seed(): void {
+    const roster: SimPlayerInfo[] = this.lastWorld
+      ? Object.values(this.lastWorld.players).map((p) => ({
+          id: p.id,
+          name: p.name,
+          color: p.color,
+        }))
+      : [];
+    const fresh = createSeedWorld(this.seed, shufflePlayers(roster));
+    this.lastWorld = fresh.world;
+    this.lastShellState = fresh.shellState;
+    for (const l of this.committedLayers) {
+      l.enabled = false;
+      l.status = 'quarantined';
+    }
+    this.stackRevision += 1;
+    this.timelineEpoch += 1;
+  }
+
+  private async bootWithRecoveryRetries(
+    initialQuarantinedIds: string[],
+    initialMsg: string,
+    reason: string,
+  ): Promise<{ quarantinedIds: string[]; recoveryMsg: string; booted: boolean }> {
+    const quarantinedIds = [...initialQuarantinedIds];
+    let recoveryMsg = initialMsg;
+    let fellBackToSeed = false;
+
+    for (let attempt = 0; attempt <= this.maxRespawns + 2; attempt++) {
+      if (this.terminated) return { quarantinedIds, recoveryMsg, booted: false };
+      try {
+        await this.bootWorker();
+        return { quarantinedIds, recoveryMsg, booted: true };
+      } catch (bootErr) {
+        if (this.terminated) return { quarantinedIds, recoveryMsg, booted: false };
+        const bootReason = bootErr instanceof Error ? bootErr.message : String(bootErr);
+        const bootCulpritIdx = Atomics.load(this.sabView, SAB_ACTIVE_LAYER_IDX);
+        const exceededCap = this.recordRespawnAndCheckCap();
+
+        if (
+          !fellBackToSeed &&
+          !exceededCap &&
+          bootCulpritIdx >= 0 &&
+          bootCulpritIdx < this.committedLayers.length &&
+          this.committedLayers[bootCulpritIdx].status !== 'quarantined'
+        ) {
+          const culprit = this.committedLayers[bootCulpritIdx];
+          culprit.enabled = false;
+          culprit.status = 'quarantined';
+          if (this.lastWorld && this.lastShellState) {
+            purgeLayerFromWorld(this.lastWorld, this.lastShellState, culprit.layerId);
+          }
+          this.stackRevision += 1;
+          this.timelineEpoch += 1;
+          quarantinedIds.push(culprit.layerId);
+          recoveryMsg = `Layer ${culprit.layerId} failed during recovery boot and was quarantined (${bootReason}).`;
+          continue;
+        }
+
+        if (!fellBackToSeed) {
+          fellBackToSeed = true;
+          this.resetToTurn0Seed();
+          recoveryMsg = `Recovery boot failed (${bootReason}; trigger: ${reason}); fell back to Turn 0 seed.`;
+          continue;
+        }
+
+        return { quarantinedIds, recoveryMsg, booted: false };
+      }
+    }
+    return { quarantinedIds, recoveryMsg, booted: false };
+  }
+
   private async recoverFromFault(reason: string): Promise<void> {
     if (this.terminated) return;
     if (this.recoveringPromise) return this.recoveringPromise;
@@ -351,15 +436,7 @@ export class SimHost {
       const culpritIdx = Atomics.load(this.sabView, SAB_ACTIVE_LAYER_IDX);
       await this.killCurrentWorker();
 
-      const now = Date.now();
-      while (
-        this.respawnTimestamps.length > 0 &&
-        now - this.respawnTimestamps[0] > this.respawnWindowMs
-      ) {
-        this.respawnTimestamps.shift();
-      }
-      const exceededMaxRespawns = this.respawnTimestamps.length >= this.maxRespawns;
-      this.respawnTimestamps.push(now);
+      const exceededMaxRespawns = this.recordRespawnAndCheckCap();
 
       // Staged setup faults abort without mutating the committed stack (unless respawn cap exceeded)
       if (
@@ -377,13 +454,7 @@ export class SimHost {
           }
         }
 
-        if (!this.terminated) {
-          try {
-            await this.bootWorker();
-          } catch {
-            // Fall through to settle staged RPCs cleanly
-          }
-        }
+        const outcome = await this.bootWithRecoveryRetries([], '', reason);
         for (const { id, rpc } of stagedRpcs) {
           if (rpc.kind === 'stage_batch') {
             rpc.resolve({
@@ -409,6 +480,9 @@ export class SimHost {
               })),
             });
           }
+        }
+        if (outcome.quarantinedIds.length > 0 || outcome.recoveryMsg.length > 0) {
+          this.emitRecoveryEvents(outcome.quarantinedIds, outcome.recoveryMsg, reason);
         }
         return;
       }
@@ -439,32 +513,17 @@ export class SimHost {
         }
       }
 
-      let quarantinedLayerId: string | undefined;
+      const initialQuarantined: string[] = [];
       let recoveryMsg: string;
 
       if (exceededMaxRespawns) {
-        const roster: SimPlayerInfo[] = this.lastWorld
-          ? Object.values(this.lastWorld.players).map((p) => ({
-              id: p.id,
-              name: p.name,
-              color: p.color,
-            }))
-          : [];
-        const fresh = createSeedWorld(this.seed, shufflePlayers(roster));
-        this.lastWorld = fresh.world;
-        this.lastShellState = fresh.shellState;
-        for (const l of this.committedLayers) {
-          l.enabled = false;
-          l.status = 'quarantined';
-        }
-        this.stackRevision += 1;
-        this.timelineEpoch += 1;
+        this.resetToTurn0Seed();
         recoveryMsg = `Exceeded ${this.maxRespawns} respawns in ${this.respawnWindowMs / 1000}s; fell back to Turn 0 seed.`;
       } else if (culpritIdx >= 0 && culpritIdx < this.committedLayers.length) {
         const culprit = this.committedLayers[culpritIdx];
         culprit.enabled = false;
         culprit.status = 'quarantined';
-        quarantinedLayerId = culprit.layerId;
+        initialQuarantined.push(culprit.layerId);
         if (this.lastWorld && this.lastShellState) {
           purgeLayerFromWorld(this.lastWorld, this.lastShellState, culprit.layerId);
         }
@@ -476,36 +535,10 @@ export class SimHost {
         recoveryMsg = `SimWorker recovered from checkpoint (${reason}).`;
       }
 
-      if (this.terminated) return;
-      try {
-        await this.bootWorker();
-      } catch {
-        return;
-      }
+      const outcome = await this.bootWithRecoveryRetries(initialQuarantined, recoveryMsg, reason);
       if (this.terminated) return;
 
-      if (this.lastWorld && this.lastShellState) {
-        if (quarantinedLayerId) {
-          const qEv: SimQuarantineEvent = {
-            layerId: quarantinedLayerId,
-            reason,
-            stackRevision: this.stackRevision,
-            world: structuredClone(this.lastWorld),
-            shellState: structuredClone(this.lastShellState),
-          };
-          for (const cb of this.quarantineListeners) cb(qEv);
-        }
-
-        const rEv: SimRecoveredEvent = {
-          stackRevision: this.stackRevision,
-          timelineEpoch: this.timelineEpoch,
-          message: recoveryMsg,
-          quarantinedLayerId,
-          world: structuredClone(this.lastWorld),
-          shellState: structuredClone(this.lastShellState),
-        };
-        for (const cb of this.recoveredListeners) cb(rEv);
-      }
+      this.emitRecoveryEvents(outcome.quarantinedIds, outcome.recoveryMsg, reason);
     })();
 
     try {
@@ -513,6 +546,33 @@ export class SimHost {
     } finally {
       this.recoveringPromise = null;
     }
+  }
+
+  private emitRecoveryEvents(
+    quarantinedIds: string[],
+    recoveryMsg: string,
+    reason: string,
+  ): void {
+    if (!this.lastWorld || !this.lastShellState) return;
+    for (const qId of quarantinedIds) {
+      const qEv: SimQuarantineEvent = {
+        layerId: qId,
+        reason,
+        stackRevision: this.stackRevision,
+        world: structuredClone(this.lastWorld),
+        shellState: structuredClone(this.lastShellState),
+      };
+      for (const cb of this.quarantineListeners) cb(qEv);
+    }
+    const rEv: SimRecoveredEvent = {
+      stackRevision: this.stackRevision,
+      timelineEpoch: this.timelineEpoch,
+      message: recoveryMsg,
+      quarantinedLayerId: quarantinedIds[quarantinedIds.length - 1],
+      world: structuredClone(this.lastWorld),
+      shellState: structuredClone(this.lastShellState),
+    };
+    for (const cb of this.recoveredListeners) cb(rEv);
   }
 
   private handleWorkerMessage(msg: WorkerToHostMessage): void {

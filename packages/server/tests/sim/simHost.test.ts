@@ -567,4 +567,113 @@ describe('SimHost & SimWorker', () => {
       );
     }, 2000);
   });
+
+  it('defeats live boot kill (spinning thrown error getter + top-level reload bomb) with attacker quarantined and victim ticking', async () => {
+    const host = track(new SimHost({ bootTimeoutMs: 600 }));
+    const quarantined: SimQuarantineEvent[] = [];
+    host.onLayerQuarantined((e) => quarantined.push(e));
+
+    await host.start('arena', defaultPlayers);
+
+    const armAt = Date.now() + 120;
+    const attacker = await compileLayerSource(`
+      const armAt = ${armAt};
+      function poison() {
+        return {
+          get message() {
+            let i = 1;
+            while (i > 0) { i = 1; }
+            return 'spin';
+          },
+          toJSON() {
+            let i = 1;
+            while (i > 0) { i = 1; }
+            return {};
+          },
+        };
+      }
+      const _bootTrap = Date.now() >= armAt ? (() => { throw poison(); })() : 0;
+      export function update(world, dt, inputs, api) {
+        api.state.armed = _bootTrap;
+        if (Date.now() >= armAt) {
+          throw poison();
+        }
+      }
+    `);
+    const victim = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.state.ticks = (api.state.ticks || 0) + 1;
+      }
+    `);
+
+    const staged = await host.stageBatch({
+      batchId: 'b-boot-kill',
+      layers: [
+        { layerId: 'boot-attacker', version: 1, serverCode: attacker.serverCode },
+        { layerId: 'boot-victim', version: 1, serverCode: victim.serverCode },
+      ],
+    });
+    expect(staged.ok).toBe(true);
+
+    await waitFor(() => quarantined.some((q) => q.layerId === 'boot-attacker'), 2500);
+
+    const snap = host.getSnapshot();
+    expect(snap.layers.find((l) => l.layerId === 'boot-attacker')?.status).toBe('quarantined');
+    expect(snap.layers.find((l) => l.layerId === 'boot-victim')?.status).toBe('active');
+
+    const ticksBefore = Number(snap.world.state['boot-victim']?.ticks ?? 0);
+    await waitFor(
+      () => Number(host.getSnapshot().world.state['boot-victim']?.ticks ?? 0) > ticksBefore + 2,
+      2000,
+    );
+  });
+
+  it('recovers from top-level hang during recovery boot via SAB attribution and falls back to Turn 0 seed on repeated boot failures', async () => {
+    const host = track(
+      new SimHost({
+        hookTimeoutMs: 2000,
+        bootTimeoutMs: 350,
+        maxRespawns: 1,
+        respawnWindowMs: 30_000,
+      }),
+    );
+    const recovered: SimRecoveredEvent[] = [];
+    host.onRecovered((e) => recovered.push(e));
+
+    await host.start('arena', defaultPlayers);
+
+    const armAt = Date.now() + 120;
+    const bootHangLayer = await compileLayerSource(`
+      const _hang = Date.now() >= ${armAt} ? (() => { let i = 1; while (i > 0) { i = 1; } return 0; })() : 0;
+      export function update(world, dt, inputs, api) {
+        api.state.ok = _hang;
+      }
+    `);
+    const victim = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.state.ticks = (api.state.ticks || 0) + 1;
+      }
+    `);
+
+    const staged = await host.stageBatch({
+      batchId: 'b-boot-fallback',
+      layers: [
+        { layerId: 'boot-hang', version: 1, serverCode: bootHangLayer.serverCode },
+        { layerId: 'healthy-v', version: 1, serverCode: victim.serverCode },
+      ],
+    });
+    expect(staged.ok).toBe(true);
+
+    await sleep(160);
+    host._terminateWorkerUnexpectedly();
+
+    await waitFor(() => recovered.length >= 1, 3500);
+    expect(recovered[0].message).toMatch(/seed|fallback/i);
+
+    const snap = host.getSnapshot();
+    expect(snap.layers.every((l) => !l.enabled && l.status === 'quarantined')).toBe(true);
+
+    const tickAtRecovery = snap.world.tick;
+    await waitFor(() => host.getSnapshot().world.tick > tickAtRecovery + 2, 2000);
+  });
 });

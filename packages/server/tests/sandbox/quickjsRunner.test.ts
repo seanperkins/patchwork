@@ -547,6 +547,40 @@ describe('QuickJsSandbox & worldReconciler', () => {
     expect(typeof vicRes.state?.r).toBe('number');
   });
 
+  it('bounds formatErrorHandle under interrupt handler when a layer throws an object with spinning message getter and toJSON', async () => {
+    const sb = await makeSandbox();
+    const { world } = createSeedWorld('arena', [
+      { id: 'p1', name: 'Alice', color: '#f00' },
+    ]);
+
+    const poisonErrorLayer = await compileLayerSource(`
+      export function update() {
+        throw {
+          get message() {
+            let i = 1;
+            while (i > 0) { i = 1; }
+            return 'never';
+          },
+          toJSON() {
+            let i = 1;
+            while (i > 0) { i = 1; }
+            return {};
+          },
+        };
+      }
+    `);
+
+    sb.loadLayer('poison-err', poisonErrorLayer.serverCode);
+    sb.setWorldSnapshot(world);
+    const t0 = performance.now();
+    const res = sb.runHook('poison-err', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    const elapsed = performance.now() - t0;
+
+    expect(res.ok).toBe(false);
+    expect(res.error).toBeTruthy();
+    expect(elapsed).toBeLessThan(300);
+  });
+
   it('purgeLayerFromWorld removes entities, surfaces, hud, state, and mods by layerId', async () => {
     const sb = await makeSandbox();
     const { world, shellState } = createSeedWorld('arena', [

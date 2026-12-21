@@ -171,6 +171,7 @@ async function main(): Promise<void> {
     layer.enabled = false;
     layer.status = 'quarantined';
     disableAndPurgeLayer(idx, world, shellState, false);
+    sandbox.unloadLayer(layer.layerId);
     stackRevision += 1;
 
     post({
@@ -551,28 +552,29 @@ async function main(): Promise<void> {
 
     for (let i = 0; i < layers.length; i++) {
       const layer = layers[i];
+      if (!layer.enabled || layer.status !== 'active') continue;
+      Atomics.store(sabView, SAB_ACTIVE_LAYER_IDX, i);
+      Atomics.store(sabView, SAB_ACTIVE_HOOK_CODE, HOOK_SETUP);
       try {
         sandbox.loadLayer(layer.layerId, layer.serverCode, hookTimeoutMs);
-        if (layer.enabled && layer.status === 'active' && sandbox.hasHook(layer.layerId, 'setup')) {
-          Atomics.store(sabView, SAB_ACTIVE_LAYER_IDX, i);
-          Atomics.store(sabView, SAB_ACTIVE_HOOK_CODE, HOOK_SETUP);
-          try {
-            sandbox.setWorldSnapshot(world);
-            const res = sandbox.runHook(layer.layerId, 'setup', { timeoutMs: hookTimeoutMs });
-            const rec = reconcileHookResult(world, shellState, layer.layerId, res, false);
-            if (!rec.ok) {
-              layer.enabled = false;
-              layer.status = 'quarantined';
-              purgeLayerFromWorld(world, shellState, layer.layerId);
-            }
-          } finally {
-            clearSabActive();
+        if (sandbox.hasHook(layer.layerId, 'setup')) {
+          sandbox.setWorldSnapshot(world);
+          const res = sandbox.runHook(layer.layerId, 'setup', { timeoutMs: hookTimeoutMs });
+          const rec = reconcileHookResult(world, shellState, layer.layerId, res, false);
+          if (!rec.ok) {
+            layer.enabled = false;
+            layer.status = 'quarantined';
+            sandbox.unloadLayer(layer.layerId);
+            purgeLayerFromWorld(world, shellState, layer.layerId);
           }
         }
       } catch {
         layer.enabled = false;
         layer.status = 'quarantined';
+        sandbox.unloadLayer(layer.layerId);
         purgeLayerFromWorld(world, shellState, layer.layerId);
+      } finally {
+        clearSabActive();
       }
     }
 
@@ -606,12 +608,20 @@ async function main(): Promise<void> {
         slowTicks.clear();
         stackOverrunTicks = 0;
 
-        for (const layer of layers) {
+        for (let i = 0; i < layers.length; i++) {
+          const layer = layers[i];
+          if (!layer.enabled || layer.status === 'quarantined') continue;
+          Atomics.store(sabView, SAB_ACTIVE_LAYER_IDX, i);
+          Atomics.store(sabView, SAB_ACTIVE_HOOK_CODE, HOOK_SETUP);
           try {
             sandbox.loadLayer(layer.layerId, layer.serverCode, hookTimeoutMs);
           } catch {
             layer.enabled = false;
             layer.status = 'quarantined';
+            sandbox.unloadLayer(layer.layerId);
+            purgeLayerFromWorld(world, shellState, layer.layerId);
+          } finally {
+            clearSabActive();
           }
         }
 
@@ -743,6 +753,7 @@ async function main(): Promise<void> {
           } else {
             purgeLayerFromWorld(world, shellState, layer.layerId);
           }
+          sandbox.unloadLayer(layer.layerId);
           layer.enabled = false;
           stackRevision += 1;
           post({
@@ -758,7 +769,7 @@ async function main(): Promise<void> {
           return;
         }
 
-        // Enabling: run setup once on cloned state to keep atomic if it fails
+        // Enabling: load layer if not loaded and run setup once on cloned state to keep atomic
         if (layer.enabled && layer.status === 'active') {
           post({
             type: 'sim:ack',
@@ -777,10 +788,11 @@ async function main(): Promise<void> {
         purgeLayerFromWorld(cloneWorld, cloneShell, layer.layerId);
         let ok = true;
         let error: string | undefined;
-        if (sandbox.hasHook(layer.layerId, 'setup')) {
-          Atomics.store(sabView, SAB_ACTIVE_LAYER_IDX, idx);
-          Atomics.store(sabView, SAB_ACTIVE_HOOK_CODE, HOOK_SETUP);
-          try {
+        Atomics.store(sabView, SAB_ACTIVE_LAYER_IDX, idx);
+        Atomics.store(sabView, SAB_ACTIVE_HOOK_CODE, HOOK_SETUP);
+        try {
+          sandbox.loadLayer(layer.layerId, layer.serverCode, hookTimeoutMs);
+          if (sandbox.hasHook(layer.layerId, 'setup')) {
             sandbox.setWorldSnapshot(cloneWorld);
             const res = sandbox.runHook(layer.layerId, 'setup', { timeoutMs: hookTimeoutMs });
             const rec = reconcileHookResult(cloneWorld, cloneShell, layer.layerId, res, false);
@@ -788,9 +800,15 @@ async function main(): Promise<void> {
               ok = false;
               error = rec.error ?? 'Layer setup failed';
             }
-          } finally {
-            clearSabActive();
           }
+        } catch (err) {
+          ok = false;
+          error = err instanceof Error ? err.message : String(err);
+        } finally {
+          clearSabActive();
+        }
+        if (!ok) {
+          sandbox.unloadLayer(layer.layerId);
         }
         if (ok) {
           world = cloneWorld;
@@ -928,12 +946,20 @@ async function main(): Promise<void> {
         slowTicks.clear();
         stackOverrunTicks = 0;
 
-        for (const layer of layers) {
+        for (let i = 0; i < layers.length; i++) {
+          const layer = layers[i];
+          if (!layer.enabled || layer.status === 'quarantined') continue;
+          Atomics.store(sabView, SAB_ACTIVE_LAYER_IDX, i);
+          Atomics.store(sabView, SAB_ACTIVE_HOOK_CODE, HOOK_SETUP);
           try {
             sandbox.loadLayer(layer.layerId, layer.serverCode, hookTimeoutMs);
           } catch {
             layer.enabled = false;
             layer.status = 'quarantined';
+            sandbox.unloadLayer(layer.layerId);
+            purgeLayerFromWorld(world, shellState, layer.layerId);
+          } finally {
+            clearSabActive();
           }
         }
 
