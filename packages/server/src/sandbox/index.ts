@@ -1,4 +1,4 @@
-export { CtxRecorder, createRenderApi, QUICKJS_CTX_RECORDER_SOURCE, type RenderApi } from './ctxRecorder.js';
+export { QUICKJS_CTX_RECORDER_SOURCE } from './ctxRecorder.js';
 export {
   QuickJsSandbox,
   type HookPlayerInput,

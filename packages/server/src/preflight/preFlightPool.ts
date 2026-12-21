@@ -17,7 +17,6 @@ interface QueuedJob {
 
 interface WorkerSlot {
   worker: Worker;
-  busy: boolean;
   currentJob: QueuedJob | null;
   timeoutHandle: NodeJS.Timeout | null;
 }
@@ -83,7 +82,6 @@ export class PreFlightPool {
     const worker = spawnPreFlightWorker();
     const slot: WorkerSlot = {
       worker,
-      busy: false,
       currentJob: null,
       timeoutHandle: null,
     };
@@ -97,7 +95,6 @@ export class PreFlightPool {
         slot.timeoutHandle = null;
       }
       slot.currentJob = null;
-      slot.busy = false;
 
       if (msg.ok && msg.res) {
         job.resolve(msg.res);
@@ -132,7 +129,6 @@ export class PreFlightPool {
     }
     const job = slot.currentJob;
     slot.currentJob = null;
-    slot.busy = false;
 
     const idx = this.slots.indexOf(slot);
     if (idx >= 0) this.slots.splice(idx, 1);
@@ -155,7 +151,6 @@ export class PreFlightPool {
   }
 
   private dispatchToSlot(slot: WorkerSlot, job: QueuedJob): void {
-    slot.busy = true;
     slot.currentJob = job;
 
     const wallMs = Math.max(
@@ -174,7 +169,7 @@ export class PreFlightPool {
   private drainQueue(): void {
     if (this.terminated || this.queue.length === 0) return;
 
-    let freeSlot = this.slots.find((s) => !s.busy);
+    let freeSlot = this.slots.find((s) => s.currentJob === null);
     if (!freeSlot && this.slots.length < this.maxWorkers) {
       freeSlot = this.createSlot();
     }

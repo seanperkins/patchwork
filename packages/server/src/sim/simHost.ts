@@ -342,7 +342,7 @@ export class SimHost {
       const culpritIdx = Atomics.load(this.sabView, SAB_ACTIVE_LAYER_IDX);
       await this.killCurrentWorker();
 
-      // Case 1: Uncommitted staged batch setup stalled (SAB range 100..129)
+      // Staged setup faults abort without mutating the committed stack
       if (
         culpritIdx >= SAB_STAGED_LAYER_OFFSET &&
         culpritIdx < SAB_STAGED_LAYER_OFFSET + CAPS.MAX_STORED_LAYERS
@@ -362,7 +362,6 @@ export class SimHost {
         return;
       }
 
-      // Reject any non-batch in-flight RPCs (and resolve any pending batch as failed)
       for (const [id, rpc] of this.pendingRpcs.entries()) {
         this.pendingRpcs.delete(id);
         if (rpc.kind === 'stage_batch') {
@@ -373,7 +372,6 @@ export class SimHost {
       }
       this.activeStageBatchReqId = null;
 
-      // Track respawn rate within respawnWindowMs
       const now = Date.now();
       while (
         this.respawnTimestamps.length > 0 &&
@@ -388,7 +386,6 @@ export class SimHost {
       let recoveryMsg: string;
 
       if (exceededMaxRespawns) {
-        // Fallback cleanly to Turn 0 seed preserving live players
         const roster: SimPlayerInfo[] = this.lastWorld
           ? Object.values(this.lastWorld.players).map((p) => ({
               id: p.id,

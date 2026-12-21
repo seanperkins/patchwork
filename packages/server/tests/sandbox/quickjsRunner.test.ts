@@ -4,34 +4,8 @@ import { compileLayerSource } from '../../src/compiler/index.js';
 import {
   QuickJsSandbox,
   reconcileHookResult,
-  CtxRecorder,
   purgeLayerFromWorld,
 } from '../../src/sandbox/index.js';
-
-describe('CtxRecorder', () => {
-  it('records valid draw ops and rejects non-finite coordinates or > 1000 ops', () => {
-    const rec = new CtxRecorder();
-    rec.fillStyle = '#ff0000';
-    rec.beginPath();
-    rec.arc(100, 200, 25, 0, Math.PI * 2);
-    rec.fill();
-    expect(rec.nonFinite).toBe(false);
-    expect(rec.overflow).toBe(false);
-    expect(rec.ops.length).toBe(4);
-
-    const bad = new CtxRecorder();
-    bad.fillRect(10, Number.NaN, 50, 50);
-    expect(bad.nonFinite).toBe(true);
-
-    const big = new CtxRecorder();
-    for (let i = 0; i < 1005; i++) {
-      big.fillRect(i, 0, 1, 1);
-    }
-    expect(big.overflow).toBe(true);
-    expect(big.ops.length).toBe(1000);
-    expect(big.totalOps).toBe(1005);
-  });
-});
 
 describe('QuickJsSandbox & worldReconciler', () => {
   const sandboxes: QuickJsSandbox[] = [];
@@ -333,6 +307,50 @@ describe('QuickJsSandbox & worldReconciler', () => {
     const floodRes = sb.runRenderTest(floodCompiled.renderTestCode, world, 'flood-render', 50);
     expect(floodRes.ok).toBe(false);
     expect(floodRes.opsCount).toBeGreaterThan(1000);
+
+    const nanCompiled = await compileLayerSource(`
+      export function render(ctx) {
+        ctx.fillRect(10, Number.NaN, 50, 50);
+      }
+    `);
+    const nanRes = sb.runRenderTest(nanCompiled.renderTestCode, world, 'nan-render', 50);
+    expect(nanRes.ok).toBe(false);
+    expect(nanRes.error).toMatch(/non-finite/i);
+  });
+
+  it('freezes built-in prototypes inside QuickJS so one layer cannot pollute another', async () => {
+    const sb = await makeSandbox();
+    const { world } = createSeedWorld('arena', [
+      { id: 'p1', name: 'Alice', color: '#f00' },
+    ]);
+
+    sb.loadLayer(
+      'polluter',
+      `exports.update = function() {
+        try { Object.prototype.evil = 1; } catch {}
+        try { Array.prototype.evil = 1; } catch {}
+      };`,
+    );
+    sb.loadLayer(
+      'victim',
+      `exports.update = function(w, dt, inp, api) {
+        api.state.objFrozen = Object.isFrozen(Object.prototype);
+        api.state.arrFrozen = Object.isFrozen(Array.prototype);
+        api.state.fnFrozen = Object.isFrozen(Function.prototype);
+        api.state.polluted = ('evil' in {}) || ('evil' in []);
+      };`,
+    );
+
+    sb.setWorldSnapshot(world);
+    sb.runHook('polluter', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    const victimRes = sb.runHook('victim', 'update', { dt: 1 / 30, inputs: {}, timeoutMs: 50 });
+    expect(victimRes.ok).toBe(true);
+    expect(victimRes.state).toEqual({
+      objFrozen: true,
+      arrFrozen: true,
+      fnFrozen: true,
+      polluted: false,
+    });
   });
 
   it('purgeLayerFromWorld removes entities, surfaces, hud, state, and mods by layerId', async () => {

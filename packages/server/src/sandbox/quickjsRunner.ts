@@ -66,6 +66,18 @@ const HARDEN_EVAL_AND_FUNCTION_JS = `
     writable: false,
     configurable: false,
   });
+  const protos = [
+    Object.prototype,
+    Array.prototype,
+    Function.prototype,
+    String.prototype,
+    Number.prototype,
+    Boolean.prototype,
+    RegExp.prototype,
+  ];
+  for (let i = 0; i < protos.length; i++) {
+    Object.freeze(protos[i]);
+  }
 })();
 `;
 

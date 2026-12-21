@@ -304,7 +304,6 @@ async function main(): Promise<void> {
       }
     }
 
-    // 3-tick per-layer (> 6ms) and total stack (> 20ms) overrun quarantine
     for (let i = 0; i < layers.length; i++) {
       const layer = layers[i];
       if (!layer.enabled || layer.status !== 'active') continue;
