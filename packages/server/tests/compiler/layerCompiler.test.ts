@@ -213,6 +213,12 @@ describe('compileLayerSource — rejections', () => {
     ['unsupported meta property', `export const meta = { title: "Ok", authorNote: "SECRET" }; export function render() {}`],
     ['1000-deep member chain', `export function update(a) { return a${'.b'.repeat(1000)}; }`],
     ['3500 chained unary +a', `export function update(a) { return ${'+'.repeat(3500)}a; }`],
+    ['reassigning top-level class', `class S {} export function update(){ S = (typeof S === 'number' ? S : 0) + 1; return S; }`],
+    ['Object.getOwnPropertyDescriptor constructor escape', `export function update(){ const F = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(()=>0), 'constructor').value; return F('return this')(); }`],
+    ['Object.getPrototypeOf call', `export function update(){ return Object.getPrototypeOf({}); }`],
+    ['Object.defineProperty call', `export function update(o){ return Object.defineProperty(o, 'x', { value: 1 }); }`],
+    ['folded constructor string literal', `export function update(){ return 'con' + 'structor'; }`],
+    ['top-level non-declaration statement', `const T = []; for (let i = 0; i < 3; i++) T.push(i); export function render() {}`],
   ];
 
   for (const [label, src] of rejectedCases) {

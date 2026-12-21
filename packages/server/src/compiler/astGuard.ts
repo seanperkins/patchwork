@@ -23,6 +23,7 @@ export type HookName = (typeof HOOK_NAMES)[number];
 export interface PreBundleResult {
   presentExports: Set<HookName>;
   meta: LayerMeta;
+  clientSource: string;
 }
 
 export const FORBIDDEN_GLOBALS = new Set([
@@ -73,6 +74,15 @@ export const FORBIDDEN_GLOBALS = new Set([
 ]);
 
 const FORBIDDEN_PROPS = new Set(['constructor', '__proto__', 'prototype']);
+// Runtime-constructed strings are outside static AST reach and contained by QuickJS-WASM (invariant 1).
+const FORBIDDEN_OBJECT_METHODS = new Set([
+  'getOwnPropertyDescriptor',
+  'getOwnPropertyDescriptors',
+  'getPrototypeOf',
+  'setPrototypeOf',
+  'defineProperty',
+  'defineProperties',
+]);
 const TARGETED_PLAYER_PROPS = new Set(['name', 'id']);
 const EQUALITY_OPS = new Set(['===', '!==', '==', '!=']);
 const HOOK_SET = new Set<string>(HOOK_NAMES);
@@ -373,7 +383,6 @@ export function stripJsComments(source: string): string {
       },
     });
     while (tokens.getToken().type !== acorn.tokTypes.eof) {
-      // no-op
     }
   } catch {
     return source;
@@ -470,8 +479,15 @@ function runPreBundleGuardInner(source: string): PreBundleResult {
           topLevelDecls.set(id.name as string, decl);
         }
       }
+    } else if (stmt.type === 'ClassDeclaration') {
+      continue;
+    } else if (stmt.type === 'EmptyStatement') {
+      continue;
     } else {
       rejectTopLevelVar(stmt);
+      throw new LayerCompileError(
+        'Top-level statements other than declarations and exports are forbidden in turn layers.',
+      );
     }
   }
 
@@ -565,8 +581,11 @@ function runPreBundleGuardInner(source: string): PreBundleResult {
     }
   });
 
+  checkNode(ast, createScope(null, true, false), 'pre-bundle');
+
   const meta = extractMetaFromAst(ast);
-  return { presentExports, meta };
+  const clientSource = extractClientSourceFromAst(ast, source);
+  return { presentExports, meta, clientSource };
 }
 
 interface Scope {
@@ -874,7 +893,7 @@ function checkNode(node: AnyNode | null | undefined, scope: Scope, label: string
           checkPatternExpressions(d.id as AnyNode, loopScope, label);
         }
       } else {
-        checkPatternRefs(left, loopScope, label, true);
+        checkPatternRefs(left, loopScope, label);
       }
       checkNode(node.right as AnyNode, loopScope, label);
       checkNode(node.body as AnyNode, loopScope, label);
@@ -927,16 +946,53 @@ function checkNode(node: AnyNode | null | undefined, scope: Scope, label: string
       return;
     }
 
+    case 'Literal': {
+      if (typeof node.value === 'string' && FORBIDDEN_PROPS.has(node.value)) {
+        throw new LayerCompileError(`[${label}] String literal '${node.value}' is forbidden.`);
+      }
+      return;
+    }
+
+    case 'TemplateLiteral': {
+      const folded = evalConstString(node);
+      if (folded !== null && FORBIDDEN_PROPS.has(folded)) {
+        throw new LayerCompileError(`[${label}] Template literal '${folded}' is forbidden.`);
+      }
+      for (const expr of node.expressions as AnyNode[]) {
+        checkNode(expr, scope, label);
+      }
+      return;
+    }
+
+    case 'BinaryExpression': {
+      if (node.operator === '+') {
+        const folded = evalConstString(node);
+        if (folded !== null && FORBIDDEN_PROPS.has(folded)) {
+          throw new LayerCompileError(`[${label}] Folded string '${folded}' is forbidden.`);
+        }
+      }
+      checkNode(node.left as AnyNode, scope, label);
+      checkNode(node.right as AnyNode, scope, label);
+      return;
+    }
+
     case 'MemberExpression': {
       checkNode(node.object as AnyNode, scope, label);
       if (!node.computed) {
         const prop = node.property as AnyNode;
-        if (prop.type === 'Identifier' && FORBIDDEN_PROPS.has(prop.name as string)) {
+        if (
+          prop.type === 'Identifier' &&
+          (FORBIDDEN_PROPS.has(prop.name as string) ||
+            FORBIDDEN_OBJECT_METHODS.has(prop.name as string))
+        ) {
           throw new LayerCompileError(`[${label}] Access to '.${prop.name}' is forbidden.`);
         }
       } else {
         const folded = evalConstString(node.property as AnyNode);
-        if (folded !== null && FORBIDDEN_PROPS.has(folded)) {
+        if (
+          folded !== null &&
+          (FORBIDDEN_PROPS.has(folded) || FORBIDDEN_OBJECT_METHODS.has(folded))
+        ) {
           throw new LayerCompileError(`[${label}] Computed access to '${folded}' is forbidden.`);
         }
         checkNode(node.property as AnyNode, scope, label);
@@ -1014,7 +1070,7 @@ function checkNode(node: AnyNode | null | undefined, scope: Scope, label: string
         left.type === 'RestElement'
       ) {
         checkPatternExpressions(left, scope, label);
-        checkPatternRefs(left, scope, label, true);
+        checkPatternRefs(left, scope, label);
       } else {
         if (left.type === 'Identifier' && isTopLevelImmutableBinding(scope, left.name as string)) {
           throw new LayerCompileError(
@@ -1182,12 +1238,11 @@ function checkPatternRefs(
   pattern: AnyNode | null | undefined,
   scope: Scope,
   label: string,
-  isWrite = false,
 ): void {
   if (!pattern) return;
   switch (pattern.type) {
     case 'Identifier':
-      if (isWrite && isTopLevelImmutableBinding(scope, pattern.name as string)) {
+      if (isTopLevelImmutableBinding(scope, pattern.name as string)) {
         throw new LayerCompileError(
           `[${label}] Reassigning top-level binding '${pattern.name}' is forbidden.`,
         );
@@ -1198,22 +1253,22 @@ function checkPatternRefs(
       checkNode(pattern, scope, label);
       break;
     case 'AssignmentPattern':
-      checkPatternRefs(pattern.left as AnyNode, scope, label, isWrite);
+      checkPatternRefs(pattern.left as AnyNode, scope, label);
       break;
     case 'RestElement':
-      checkPatternRefs(pattern.argument as AnyNode, scope, label, isWrite);
+      checkPatternRefs(pattern.argument as AnyNode, scope, label);
       break;
     case 'ArrayPattern':
       for (const el of pattern.elements as Array<AnyNode | null>) {
-        checkPatternRefs(el, scope, label, isWrite);
+        checkPatternRefs(el, scope, label);
       }
       break;
     case 'ObjectPattern':
       for (const prop of pattern.properties as AnyNode[]) {
         if (prop.type === 'RestElement') {
-          checkPatternRefs(prop.argument as AnyNode, scope, label, isWrite);
+          checkPatternRefs(prop.argument as AnyNode, scope, label);
         } else if (prop.type === 'Property') {
-          checkPatternRefs(prop.value as AnyNode, scope, label, isWrite);
+          checkPatternRefs(prop.value as AnyNode, scope, label);
         }
       }
       break;
@@ -1273,10 +1328,13 @@ export function extractClientSource(source: string): string {
       ecmaVersion: 2022,
       sourceType: 'module',
     }) as unknown as AnyNode;
+    return extractClientSourceFromAst(ast, source);
+  }, 'client-extract');
+}
 
+function extractClientSourceFromAst(ast: AnyNode, source: string): string {
   interface DeclUnit {
     index: number;
-    names: Set<string>;
     snippet: string;
     refs: Set<string>;
   }
@@ -1288,7 +1346,7 @@ export function extractClientSource(source: string): string {
   const registerUnit = (node: AnyNode, names: Set<string>, snippet: string): void => {
     const refs = new Set<string>();
     collectReferencedIds(node, refs);
-    const unit: DeclUnit = { index: units.length, names, snippet, refs };
+    const unit: DeclUnit = { index: units.length, snippet, refs };
     units.push(unit);
     for (const name of names) nameToUnit.set(name, unit);
   };
@@ -1367,5 +1425,4 @@ export function extractClientSource(source: string): string {
     e.local === e.exported ? e.exported : `${e.local} as ${e.exported}`,
   );
   return `${ordered.map((u) => u.snippet).join('\n')}\nexport { ${exportSpecs.join(', ')} };\n`;
-  }, 'client-extract');
 }

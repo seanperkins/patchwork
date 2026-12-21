@@ -2,7 +2,6 @@ import esbuild from 'esbuild';
 import { CAPS, type LayerMeta } from '@patchwork/shared';
 import {
   LayerCompileError,
-  extractClientSource,
   runPostBundleGuard,
   runPreBundleGuard,
   type HookName,
@@ -122,11 +121,10 @@ export async function compileLayerSource(source: string): Promise<CompiledLayer>
     );
   }
 
-  const { presentExports, meta } = runPreBundleGuard(source);
+  const { presentExports, meta, clientSource } = runPreBundleGuard(source);
 
   const serverEntry = buildVirtualEntry(SERVER_HOOKS, presentExports);
   const clientEntry = buildVirtualEntry(CLIENT_HOOKS, presentExports);
-  const clientSource = extractClientSource(source);
 
   const [serverEsm, clientCode] = await Promise.all([
     bundleEsm(serverEntry, source, 'neutral', 'server'),
