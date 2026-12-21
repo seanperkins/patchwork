@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
+import { CanvasShell } from '../src/engine/canvasShell';
 import { WsClient } from '../src/net/wsClient';
 import { SecretPromptDrawer } from '../src/ui/promptDrawer';
 import { ModStack } from '../src/ui/modStack';
 import { LobbyView, copyShareLink } from '../src/ui/lobbyView';
 import { HudOverlay } from '../src/ui/hudOverlay';
-import type { LayerBundlePayload, ServerMessage } from '@patchwork/shared';
+import type { ClientMessage, LayerBundlePayload, ServerMessage, World } from '@patchwork/shared';
 
 const markup = '<img src=x onerror=alert(1)>';
 const settings = { seed: 'arena', mode: 'exquisite_corpse', revealMode: 'secret' } as const;
@@ -14,6 +15,27 @@ const layer: LayerBundlePayload = {
   title: markup, summary: markup, enabled: true, status: 'active', revealed: false,
   prompt: markup, clientCode: '',
 };
+
+const world: World = {
+  arena: { width: 1200, height: 750, bg: '#000', gravity: 0, drag: 0, bounds: 'clamp', seedType: 'arena' },
+  players: {}, entities: [], surfaces: [], hud: [], events: [], state: {}, tick: 0, time: 0, round: 1,
+};
+const joined: ServerMessage = {
+  type: 'room:joined', roomCode: 'ABCD', playerId: 'p', reconnectToken: 'private', hostId: 'p',
+  providerName: 'mock', settings, phase: 'plotting', turnState: { turnId: 1 },
+  stackRevision: 0, timelineEpoch: 0, manifest: { stackRevision: 0, timelineEpoch: 0, effectiveTick: 0, layers: [] },
+  bundles: [], world,
+};
+
+function socketFixture() {
+  const sent: ClientMessage[] = [];
+  const socket = Object.assign(new EventTarget(), {
+    readyState: Number(WebSocket.OPEN), send: (data: string) => sent.push(JSON.parse(data)), close: vi.fn(),
+  });
+  const receive = (message: ServerMessage) =>
+    socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(message) }));
+  return { socket, sent, receive };
+}
 
 function fixture() {
   const root = document.createElement('div');
@@ -24,22 +46,16 @@ function fixture() {
 afterEach(() => {
   document.body.replaceChildren();
   sessionStorage.clear();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
 
 it('neutrals held movement on prompt focus and keeps game keys suppressed', () => {
-  const messages: { type: string; right?: boolean }[] = [];
-  const socket = new EventTarget() as unknown as WebSocket;
-  Object.assign(socket, { readyState: 1, send: (data: string) => messages.push(JSON.parse(data)), close: vi.fn() });
-  const ws = new WsClient(() => {}, () => {}, () => socket);
+  const { socket, sent: messages, receive } = socketFixture();
+  const ws = new WsClient(() => {}, () => {}, () => socket as unknown as WebSocket);
   ws.join('ABCD', 'Ada');
-  socket.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({
-    type: 'room:joined', roomCode: 'ABCD', playerId: 'p', reconnectToken: 'private', hostId: 'p',
-    providerName: 'mock', settings, phase: 'plotting', turnState: { turnId: 1 },
-    stackRevision: 0, timelineEpoch: 0, manifest: { stackRevision: 0, timelineEpoch: 0, effectiveTick: 0, layers: [] },
-    bundles: [], world: { arena: {}, players: {}, entities: [], surfaces: [], hud: [], state: {}, events: [], tick: 0, time: 0, round: 1 },
-  } satisfies ServerMessage) }));
+  receive(joined);
   const prompt = new SecretPromptDrawer(fixture(), {
     submit: () => {}, neutral: (focused) => ws.setPromptFocused(focused),
   });
@@ -110,4 +126,76 @@ it('auto-submits a non-empty Chaos draft once at the deadline', () => {
   prompt.tick(1000);
   prompt.tick(1001);
   expect(submit).toHaveBeenCalledExactlyOnceWith('Make the floor bouncy');
+});
+
+it('neutrals held keys on blur and reconnects with the issued seat token', () => {
+  vi.useFakeTimers();
+  const first = socketFixture();
+  const next = socketFixture();
+  const connect = vi.fn()
+    .mockReturnValueOnce(first.socket as unknown as WebSocket)
+    .mockReturnValueOnce(next.socket as unknown as WebSocket);
+  const ws = new WsClient(() => {}, () => {}, connect);
+  try {
+    ws.join('ABCD', 'Ada');
+    first.receive(joined);
+    window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyD' }));
+    expect(first.sent.at(-1)).toMatchObject({ type: 'player:input', right: true });
+    window.dispatchEvent(new Event('blur'));
+    expect(first.sent.at(-1)).toMatchObject({ type: 'player:input', right: false, aimX: 0, aimY: 0 });
+    first.socket.readyState = WebSocket.CLOSED;
+    first.socket.dispatchEvent(new Event('close'));
+    vi.advanceTimersByTime(500);
+    expect(next.sent[0]).toEqual({ type: 'room:join', roomCode: 'ABCD', playerName: 'Ada', reconnectToken: 'private' });
+  } finally {
+    ws.close();
+  }
+});
+
+it('applies ticks only in order within the current keyframe epoch', () => {
+  const { socket, receive } = socketFixture();
+  const messages = vi.fn();
+  const ws = new WsClient(messages, () => {}, () => socket as unknown as WebSocket);
+  try {
+    ws.join('ABCD', 'Ada');
+    receive(joined);
+    const tick: ServerMessage = {
+      type: 'world:tick', tick: 5, time: 5 / 30, stackRevision: 0, timelineEpoch: 0,
+      players: {}, entities: [], cues: { banners: [], particles: [], sfx: [] },
+    };
+    receive(tick);
+    receive({ ...tick, tick: 4 });
+    receive({ ...tick, tick: 6, timelineEpoch: 1 });
+    expect(ws.snapshot?.world.tick).toBe(5);
+    expect(messages.mock.calls.map(([message]) => message.type)).toEqual(['room:joined', 'world:tick']);
+    receive({ type: 'world:keyframe', tick: 1, time: 1 / 30, stackRevision: 1, timelineEpoch: 1, world: { ...world, tick: 1 } });
+    receive({ ...tick, tick: 2, stackRevision: 1, timelineEpoch: 1 });
+    expect(ws.snapshot?.world.tick).toBe(2);
+  } finally {
+    ws.close();
+  }
+});
+
+it('isolates unmatched restores and disallows unauthorized canvas properties', () => {
+  let depth = 0;
+  const depths: number[] = [];
+  const drawing = {
+    globalCompositeOperation: 'source-over',
+    save: () => { depth++; },
+    restore: () => { depth--; },
+    fillRect: () => { depths.push(depth); },
+    setTransform: vi.fn(), beginPath: vi.fn(), moveTo: vi.fn(), lineTo: vi.fn(), stroke: vi.fn(),
+  };
+  const canvas = document.createElement('canvas');
+  vi.spyOn(canvas, 'getContext').mockReturnValue(drawing as unknown as CanvasRenderingContext2D);
+  new CanvasShell(canvas).draw(world, [{
+    layerId: 'p', version: 1, fg: [], bg: [
+      { op: 'restore' },
+      { op: 'set', prop: 'globalCompositeOperation', value: 'copy' },
+      { op: 'fillRect', x: 10, y: 10, w: 1, h: 1 },
+    ],
+  }], 'p', 0);
+  expect(depths).toEqual([0, 2]);
+  expect(depth).toBe(0);
+  expect(drawing.globalCompositeOperation).toBe('source-over');
 });

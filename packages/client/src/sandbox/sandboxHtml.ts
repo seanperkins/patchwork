@@ -15,6 +15,57 @@ export const drawArguments = {
   setLineDash: ['segments'],
 } satisfies Record<Exclude<DrawOp['op'], 'set'>, string[]>;
 
+type DrawFormats = Readonly<Record<string, readonly string[]>>;
+
+export function validateDrawOp(
+  raw: unknown, formats: DrawFormats, properties: ReadonlySet<string>,
+): DrawOp | undefined {
+  if (!raw || typeof raw !== 'object') return;
+  const command = raw as Record<string, unknown>;
+  const op = command.op;
+  if (typeof op !== 'string') return;
+  if (op === 'set') {
+    const { prop, value } = command;
+    if (typeof prop !== 'string' || !properties.has(prop)) return;
+    if (['globalAlpha', 'lineWidth', 'shadowBlur'].includes(prop)) {
+      if (typeof value !== 'number' || !Number.isFinite(value)) return;
+      return { op, prop, value: prop === 'shadowBlur' ? Math.min(16, Math.max(0, value)) : value };
+    }
+    if (typeof value !== 'string' || value.length > 256) return;
+    return { op, prop, value };
+  }
+  if (!Object.hasOwn(formats, op)) return;
+  const output: Record<string, unknown> = { op };
+  for (const key of formats[op]) {
+    const value = command[key];
+    if (value === undefined && (key === 'ccw' || key === 'maxWidth')) continue;
+    if (key === 'ccw') {
+      if (typeof value !== 'boolean') return;
+    } else if (key === 'text') {
+      if (typeof value !== 'string') return;
+      output[key] = value.slice(0, 512);
+      continue;
+    } else if (key === 'segments' || (key === 'radii' && Array.isArray(value))) {
+      if (!Array.isArray(value)) return;
+      const length = value.length;
+      if (key === 'radii' ? length < 1 || length > 4 : length > 32) return;
+      const copy: number[] = [];
+      for (let i = 0; i < length; i++) {
+        const entry: unknown = value[i];
+        if (typeof entry !== 'number' || !Number.isFinite(entry) || entry < 0) return;
+        copy.push(entry);
+      }
+      output[key] = copy;
+      continue;
+    } else if (typeof value !== 'number' || !Number.isFinite(value) ||
+               (['r', 'rx', 'ry', 'radii'].includes(key) && value < 0)) {
+      return;
+    }
+    output[key] = value;
+  }
+  return output as DrawOp;
+}
+
 export interface RenderLocal {
   playerId: string;
   time: number;
@@ -154,7 +205,6 @@ export function startSandboxSupervisor(scope: Window, openWorker: () => WorkerEn
           case 'rendered':
             if (pending !== 'render' || data.frameId !== frameId) return;
             stopOperation();
-            retries = 0;
             reply(data);
             break;
         }
@@ -202,7 +252,8 @@ export function startSandboxSupervisor(scope: Window, openWorker: () => WorkerEn
 }
 
 function startRenderWorker(
-  properties: string[], formats: typeof drawArguments, limit: number, importModule: (url: string) => Promise<unknown>,
+  properties: string[], formats: DrawFormats, limit: number,
+  check: typeof validateDrawOp, importModule: (url: string) => Promise<unknown>,
 ): void {
   interface RenderModule {
     renderBg?: RenderHook;
@@ -212,6 +263,54 @@ function startRenderWorker(
   type DrawingContext = Record<keyof typeof drawArguments, (...args: unknown[]) => void> &
     { fillStyle: unknown; font: unknown; textAlign: unknown; textBaseline: unknown };
   type RenderPlayer = World['players'][string];
+
+  const drawProperties = new Set(properties);
+  const NativePromise = Promise;
+  const turn = new MessageChannel();
+  function nextTask(): Promise<void> {
+    return new NativePromise(resolve => {
+      turn.port1.onmessage = () => resolve();
+      turn.port2.postMessage(null);
+    });
+  }
+
+  function lockIntrinsics(): void {
+    const visited = new Set<object>();
+    function lock(value: unknown): void {
+      if (!value || (typeof value !== 'object' && typeof value !== 'function') || visited.has(value)) return;
+      visited.add(value);
+      for (const key of Reflect.ownKeys(value)) {
+        const descriptor = Object.getOwnPropertyDescriptor(value, key);
+        lock(descriptor?.value);
+        lock(descriptor?.get);
+        lock(descriptor?.set);
+      }
+      lock(Object.getPrototypeOf(value));
+      Object.freeze(value);
+    }
+
+    for (const name of [
+      'Object', 'Function', 'Array', 'String', 'Number', 'Boolean', 'Symbol', 'BigInt',
+      'Math', 'JSON', 'Reflect', 'Promise', 'RegExp', 'Date', 'Error', 'EvalError',
+      'RangeError', 'ReferenceError', 'SyntaxError', 'TypeError', 'URIError', 'AggregateError',
+      'Map', 'Set', 'WeakMap', 'WeakSet', 'ArrayBuffer', 'SharedArrayBuffer', 'DataView',
+      'Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array',
+      'Int32Array', 'Uint32Array', 'Float32Array', 'Float64Array', 'BigInt64Array', 'BigUint64Array',
+      'TextEncoder',
+    ]) {
+      const descriptor = Object.getOwnPropertyDescriptor(globalThis, name);
+      if (!descriptor) continue;
+      lock(descriptor.value);
+      Object.defineProperty(globalThis, name, {
+        value: name === 'Promise' ? undefined : descriptor.value, writable: false, configurable: false,
+      });
+    }
+    lock(Object.getPrototypeOf([][Symbol.iterator]()));
+    lock(Object.getPrototypeOf(''[Symbol.iterator]()));
+    lock(Object.getPrototypeOf(new Map()[Symbol.iterator]()));
+    lock(Object.getPrototypeOf(new Set()[Symbol.iterator]()));
+  }
+  lockIntrinsics();
 
   function freeze<T>(value: T): T {
     if (value && typeof value === 'object' && !Object.isFrozen(value)) {
@@ -238,11 +337,10 @@ function startRenderWorker(
       Object.defineProperty(ctx, prop, {
         get: () => values[prop],
         set: (value: unknown) => {
-          if (typeof value !== typeof values[prop]) return;
-          if (typeof value === 'string' && value.length <= 256 || typeof value === 'number' && Number.isFinite(value)) {
-            values[prop] = value;
-            append({ op: 'set', prop, value });
-          }
+          const command = check({ op: 'set', prop, value }, formats, drawProperties);
+          if (command?.op !== 'set') return;
+          values[prop] = command.value;
+          append(command);
         },
       });
     }
@@ -250,34 +348,16 @@ function startRenderWorker(
       Object.defineProperty(ctx, op, { value: (...args: unknown[]) => {
         if (budget.count >= limit) return;
         const command: Record<string, unknown> = { op };
-        for (const [index, key] of keys.entries()) {
-          const value = args[index];
-          if (value === undefined && (key === 'maxWidth' || key === 'ccw')) continue;
-          if (key === 'ccw') {
-            if (typeof value !== 'boolean') return;
-          } else if (key === 'text') {
-            if (typeof value !== 'string') return;
-            command[key] = value.slice(0, 512);
-            continue;
-          } else if (key === 'segments' || (key === 'radii' && Array.isArray(value))) {
-            if (!Array.isArray(value) || value.length > (key === 'radii' ? 4 : 32) ||
-                (key === 'radii' && !value.length) ||
-                Array.from(value).some((entry) => !Number.isFinite(entry) || entry < 0)) return;
-            command[key] = value.slice();
-            continue;
-          } else if (typeof value !== 'number' || !Number.isFinite(value) ||
-                     (['r', 'rx', 'ry', 'radii'].includes(key) && value < 0)) {
-            return;
-          }
-          command[key] = value;
-        }
+        for (let i = 0; i < keys.length; i++) command[keys[i]] = args[i];
+        const valid = check(command, formats, drawProperties);
+        if (!valid) return;
         if (op === 'save') saved.push({ ...values });
         if (op === 'restore') {
           const previous = saved.pop();
           if (!previous) return;
           Object.assign(values, previous);
         }
-        append(command as DrawOp);
+        append(valid);
       } });
     }
     return Object.freeze(ctx);
@@ -329,10 +409,9 @@ function startRenderWorker(
     const send = port.postMessage.bind(port);
     let renderers: { layer: RenderSource; module: RenderModule }[] = [];
     function report(error: unknown, layer: RenderSource) {
-      send({
-        type: 'layer_error', layerId: layer.layerId, version: layer.version,
-        message: (error instanceof Error ? error.message : 'Renderer failed').slice(0, 240),
-      });
+      const detail: unknown = error instanceof Error ? Object.getOwnPropertyDescriptor(error, 'message')?.value : error;
+      const message = typeof detail === 'string' ? detail.slice(0, 240) : 'Renderer failed';
+      send({ type: 'layer_error', layerId: layer.layerId, version: layer.version, message });
     }
 
     port.onmessage = async ({ data }: MessageEvent<WorkerRequest>) => {
@@ -346,6 +425,7 @@ function startRenderWorker(
             let binary = '';
             for (const byte of bytes) binary += String.fromCharCode(byte);
             const module = await importModule('data:text/javascript;base64,' + btoa(binary)) as RenderModule;
+            await nextTask();
             loaded.push({ layer, module });
           } catch (error) {
             report(error, layer);
@@ -362,7 +442,7 @@ function startRenderWorker(
       freeze(world);
       freeze(data.local);
       const layers: RenderedLayer[] = [];
-      for (const { layer, module } of renderers) {
+      for (const [index, { layer, module }] of renderers.entries()) {
         const { layerId, version } = layer;
         const marker = { frameId: data.frameId, phase: 'render', layerId, version };
         send({ type: 'layer_start', ...marker });
@@ -374,14 +454,16 @@ function startRenderWorker(
         try {
           module.renderBg?.(recorder(result.bg, budget), view, data.local, api);
           module.render?.(recorder(result.fg, budget), view, data.local, api);
+          // Keep attribution until the hook's queued microtasks have drained.
+          await nextTask();
+          layers.push(result);
+          if (index === renderers.length - 1) send({ type: 'rendered', frameId: data.frameId, layers });
         } catch (error) {
           report(error, layer);
           return;
         }
-        layers.push(result);
         send({ type: 'layer_end', ...marker });
       }
-      send({ type: 'rendered', frameId: data.frameId, layers });
     };
   }, { once: true });
 }
@@ -390,7 +472,8 @@ function openBrowserWorker(script: string): WorkerEndpoint {
   const url = URL.createObjectURL(new Blob([script], { type: 'text/javascript' }));
   let worker: Worker;
   try {
-    worker = new Worker(url, { type: 'module' });
+    // Chrome can load a classic Blob worker from an opaque iframe.
+    worker = new Worker(url);
   } catch (error) {
     URL.revokeObjectURL(url);
     throw error;
@@ -416,7 +499,7 @@ function openBrowserWorker(script: string): WorkerEndpoint {
 export function renderWorkerScript(): string {
   return '(' + startRenderWorker.toString() + ')(' +
     JSON.stringify([...ALLOWED_DRAW_PROPS]) + ',' + JSON.stringify(drawArguments) + ',' +
-    CAPS.MAX_DRAW_OPS_PER_LAYER + ', url => import(url));';
+    CAPS.MAX_DRAW_OPS_PER_LAYER + ',(' + validateDrawOp.toString() + '), url => import(url));';
 }
 
 export function sandboxHtml(): string {

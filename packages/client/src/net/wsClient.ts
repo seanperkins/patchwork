@@ -181,6 +181,12 @@ export class WsClient {
         this.onConnection('online');
         this.latest = { world: message.world, stackRevision: message.stackRevision, timelineEpoch: message.timelineEpoch };
         break;
+      case 'room:error':
+        if (!this.joined) {
+          this.admission = undefined;
+          this.onConnection('offline');
+        }
+        break;
       case 'world:keyframe':
         if (!this.joined) return false;
         this.latest = { world: message.world, stackRevision: message.stackRevision, timelineEpoch: message.timelineEpoch };

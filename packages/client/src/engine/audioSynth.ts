@@ -58,8 +58,9 @@ export class AudioSynth {
     oscillator.frequency.setValueAtTime(freq, now);
     if (endFreq !== undefined) oscillator.frequency.exponentialRampToValueAtTime(endFreq, now + duration);
     voice.gain.setValueAtTime(0, now);
-    voice.gain.linearRampToValueAtTime(gain, now + Math.min(0.01, duration / 4));
-    voice.gain.exponentialRampToValueAtTime(Math.min(0.0001, gain), now + duration);
+    const peak = Math.max(0.000001, gain);
+    voice.gain.linearRampToValueAtTime(peak, now + Math.min(0.01, duration / 4));
+    voice.gain.exponentialRampToValueAtTime(Math.min(0.0001, peak), now + duration);
     oscillator.connect(voice);
     voice.connect(this.master);
     oscillator.onended = () => {

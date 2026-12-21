@@ -29,12 +29,19 @@ describe('SnapshotInterpolator', () => {
     expect(sample?.entities[0].x).toBeCloseTo(30);
   });
 
-  it('snaps positions across wraps and teleports', () => {
+  it.each([201, 1160])('snaps positions across wraps and teleports from %s', x => {
     const timeline = new SnapshotInterpolator();
-    timeline.push({ world: world(1160, 1), timelineEpoch: 1, stackRevision: 1 }, 100);
+    timeline.push({ world: world(x, 1), timelineEpoch: 1, stackRevision: 1 }, 100);
     timeline.push({ world: world(20, 2), timelineEpoch: 1, stackRevision: 1 }, 133);
     expect(timeline.sample(133)?.world.players.p.x).toBe(20);
     expect(timeline.sample(133)?.world.entities[0].x).toBe(20);
+  });
+
+  it('ignores late snapshots within the current timeline', () => {
+    const timeline = new SnapshotInterpolator();
+    timeline.push({ world: world(40, 5), timelineEpoch: 1, stackRevision: 1 }, 100);
+    timeline.push({ world: world(20, 4), timelineEpoch: 1, stackRevision: 1 }, 133);
+    expect(timeline.sample(150)?.world.tick).toBe(5);
   });
 
   it('flushes snapshots when a new timeline starts at an earlier tick', () => {

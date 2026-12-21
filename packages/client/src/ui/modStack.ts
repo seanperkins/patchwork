@@ -60,7 +60,7 @@ export class ModStack {
     root.append(this.details);
   }
 
-  update(layers: LayerBundlePayload[], playerId: string, hostId: string, phase: RoomPhase, mode: RoomSettings['mode']): void {
+  update(layers: Omit<LayerBundlePayload, 'clientCode'>[], playerId: string, hostId: string, phase: RoomPhase, mode: RoomSettings['mode']): void {
     const host = Boolean(playerId) && playerId === hostId;
     this.hostTools.hidden = !host;
     this.empty.hidden = layers.length > 0;

@@ -140,6 +140,7 @@ export class LobbyView {
     this.admission.hidden = true;
     this.identity.hidden = false;
     this.roomCode.textContent = roomCode;
+    this.code.value = roomCode;
     this.provider.textContent = provider;
     this.invite.value = new URL('/?room=' + encodeURIComponent(roomCode), location.href).href;
     this.invite.hidden = true;

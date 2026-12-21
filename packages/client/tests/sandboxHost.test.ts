@@ -2,7 +2,7 @@
 import { MessageChannel, Worker } from 'node:worker_threads';
 import { afterEach, expect, it, vi } from 'vitest';
 import { SandboxRenderHost } from '../src/sandbox/sandboxHost';
-import { renderWorkerScript, startSandboxSupervisor, type RenderedLayer, type WorkerEndpoint } from '../src/sandbox/sandboxHtml';
+import { renderWorkerScript, sandboxHtml, startSandboxSupervisor, type RenderedLayer, type WorkerEndpoint } from '../src/sandbox/sandboxHtml';
 import type { LayerBundlePayload, World } from '@patchwork/shared';
 
 type Packet = Record<string, unknown>;
@@ -42,7 +42,8 @@ function supervisorFixture() {
     workers.push(worker);
     return worker;
   });
-  const send = (data: Packet) => scope.dispatchEvent(new MessageEvent('message', { source: parent as unknown as Window, data }));
+  const send = (data: Packet, source = parent as unknown as Window) =>
+    scope.dispatchEvent(new MessageEvent('message', { source, data }));
   const emit = (index: number, data: Packet) => workers[index].onmessage?.(new MessageEvent('message', { data }));
   const layers = [frame('first'), frame('middle'), frame('last')];
   const target = { connectionId: 1, stackRevision: 1, loadId: 1 };
@@ -58,6 +59,7 @@ afterEach(() => {
 it('mounts an opaque iframe with no network access and ignores spoofed reports', () => {
   const { host, iframe, send, deliver, onError } = hostFixture();
   expect(iframe.getAttribute('sandbox')).toBe('allow-scripts');
+  expect(iframe.srcdoc).toContain("default-src 'none';");
   expect(iframe.srcdoc).toContain("worker-src blob: data:;");
   expect(iframe.srcdoc).toContain("connect-src 'none';");
   host.stage(1, 1, [frame('a')]);
@@ -142,53 +144,155 @@ it('discards messages from a terminated worker when newer revisions supersede im
   expect(parent.postMessage.mock.calls).toEqual([[{ type: 'loaded', ...newer }, '*']]);
 });
 
-it('runs the serialized renderer with Unicode code, scoped state and a shared draw budget', async () => {
+async function renderInWorker(clientCode: string, failFrameSend = false) {
   const worker = new Worker(
-    `const { parentPort } = require('node:worker_threads');
+    `const { parentPort, MessageChannel } = require('node:worker_threads');
     globalThis.self = { addEventListener(_type, listener) {
-      parentPort.once('message', port => listener({ ports: [port] }));
+      parentPort.once('message', nativePort => {
+        const port = {
+          set onmessage(handler) { nativePort.onmessage = handler; },
+          postMessage(packet) {
+            if (${failFrameSend} && packet.type === 'rendered') throw Error('Could not transfer frame');
+            nativePort.postMessage(packet);
+          },
+        };
+        listener({ ports: [port] });
+      });
     }};
     ${renderWorkerScript()}`, { eval: true },
   );
   const { port1, port2 } = new MessageChannel();
-  const result = new Promise<RenderedLayer[]>((resolve, reject) => {
+  const events: string[] = [];
+  const frame = new Promise<{ layers?: RenderedLayer[]; layerId?: string; message?: string }>((resolve, reject) => {
     worker.once('error', reject);
     port1.on('message', packet => {
+      events.push(packet.type + (packet.phase ? ':' + packet.phase : ''));
       if (packet.type === 'loaded') {
         port1.postMessage({
           type: 'render', frameId: 8, world: { ...world, state: { a: { text: '波' }, private: { text: 'secret' } } }, local,
         });
       }
-      if (packet.type === 'layer_error') reject(new Error(packet.message));
-      if (packet.type === 'rendered') resolve(packet.layers);
+      if (packet.type === 'layer_error' || packet.type === 'rendered') resolve(packet);
     });
   });
   try {
     worker.postMessage(port2, [port2]);
-    port1.postMessage({
-      type: 'load', layers: [{
-        ...frame('a'), clientCode: `
-          export function renderBg(ctx, world, local, api) {
-            if (world.state || world.layerState !== api.state || !Object.isFrozen(api.state)) throw Error('scope');
-            ctx.fillRect(Infinity, 0, 10, 10);
-            ctx.fillText('🧩' + api.state.text, 12, 20);
-            for (let i = 0; i < 997; i++) ctx.fillRect(0, 0, 1, 1);
-          }
-          export function render(ctx) {
-            ctx.restore();
-            ctx.fillStyle = 'red';
-            ctx.fillRect(20, 30, 1, 1);
-            ctx.fillRect(60, 80, 1, 1);
-          }
-        `,
-      }],
-    });
-    const [layer] = await result;
-    expect(layer.bg).toHaveLength(998);
-    expect(layer.bg[0]).toEqual({ op: 'fillText', text: '🧩波', x: 12, y: 20 });
-    expect(layer.fg).toEqual([{ op: 'set', prop: 'fillStyle', value: 'red' }, { op: 'fillRect', x: 20, y: 30, w: 1, h: 1 }]);
+    port1.postMessage({ type: 'load', layers: [{ layerId: 'a', version: 1, clientCode }] });
+    return { packet: await frame, events };
   } finally {
     port1.close();
     await worker.terminate();
   }
+}
+
+it('runs Unicode renderers with locked intrinsics, scoped state and a shared draw budget', async () => {
+  const { packet } = await renderInWorker(`
+    if (!Object.isFrozen(Math) || !Object.isFrozen(Array.prototype) || typeof Promise !== 'undefined') {
+      throw Error('worker intrinsics are mutable');
+    }
+    export function renderBg(ctx, world, local, api) {
+      if (!Object.isFrozen(world) || !Object.isFrozen(world.entities)) throw Error('mutable world');
+      if (world.state || world.layerState !== api.state || !Object.isFrozen(api.state)) throw Error('scope');
+      ctx.fillRect(Infinity, 0, 10, 10);
+      ctx.fillText('🧩' + api.state.text, 12, 20);
+      const segments = [2, 4];
+      ctx.setLineDash(segments);
+      segments[0] = 8;
+      for (let i = 0; i < 996; i++) ctx.fillRect(0, 0, 1, 1);
+    }
+    export function render(ctx) {
+      ctx.restore();
+      ctx.fillStyle = 'red';
+      ctx.fillRect(20, 30, 1, 1);
+      ctx.fillRect(60, 80, 1, 1);
+    }
+  `);
+  expect(packet.message).toBeUndefined();
+  const [layer] = packet.layers!;
+  expect(layer.bg).toHaveLength(998);
+  expect(layer.bg[0]).toEqual({ op: 'fillText', text: '🧩波', x: 12, y: 20 });
+  expect(layer.bg[1]).toEqual({ op: 'setLineDash', segments: [2, 4] });
+  expect(layer.fg).toEqual([{ op: 'set', prop: 'fillStyle', value: 'red' }, { op: 'fillRect', x: 20, y: 30, w: 1, h: 1 }]);
+});
+
+it('attributes frame transfer failures before closing the active layer marker', async () => {
+  const { packet, events } = await renderInWorker('export function render(ctx) { ctx.fillRect(1, 2, 3, 4); }', true);
+  expect(packet).toMatchObject({ type: 'layer_error', layerId: 'a', version: 1, message: 'Could not transfer frame' });
+  expect(events.slice(-2)).toEqual(['layer_start:render', 'layer_error']);
+});
+
+it('drops a malformed frame batch and accepts the next valid frame', () => {
+  const { host, send, deliver } = hostFixture();
+  host.stage(1, 1, [frame('a')]);
+  deliver({ ...send.mock.calls.at(-1)![0], type: 'loaded' });
+  const publish = (layers: unknown) => {
+    host.render(1, 1, world, local);
+    const request = send.mock.calls.at(-1)![0];
+    deliver({ ...request, type: 'rendered', layers });
+  };
+  for (const layers of [
+    [null],
+    [{ layerId: 'a', version: 0, bg: [], fg: [] }],
+    [{ layerId: 'a', version: 1, bg: [], fg: [{ op: 'setLineDash', segments: Array(33).fill(1) }] }],
+    [{ layerId: 'a', version: 1, bg: [], fg: [{ op: 'fillRect', x: Infinity, y: 0, w: 1, h: 1 }] }],
+  ]) {
+    publish(layers);
+    expect(host.render(1, 1, world, local)).toEqual([]);
+  }
+  publish([{ layerId: 'a', version: 1, bg: [], fg: [{ op: 'set', prop: 'shadowBlur', value: 9999 }] }]);
+  expect(host.render(1, 1, world, local)).toEqual([
+    { layerId: 'a', version: 1, bg: [], fg: [{ op: 'set', prop: 'shadowBlur', value: 16 }] },
+  ]);
+  host.dispose();
+});
+
+it('reports only bounded string errors to the room', () => {
+  const { host, send, deliver, onError } = hostFixture();
+  host.stage(1, 1, [frame('a')]);
+  const load = send.mock.calls.at(-1)![0];
+  deliver({ ...load, type: 'layer_error', layerId: 'a', version: 1, message: ['diagnostic'] });
+  deliver({ ...load, type: 'layer_error', layerId: 'a', version: 1, message: 'x'.repeat(500) });
+  expect(onError.mock.calls).toEqual([
+    ['a', 1, 'Renderer failed'],
+    ['a', 1, 'x'.repeat(240)],
+  ]);
+  host.dispose();
+});
+
+it('stops retrying recurrent unattributed stalls even when workers briefly render', () => {
+  const { parent, workers, send, emit, target } = supervisorFixture();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const frameId = 2 * attempt + 1;
+    emit(attempt, { type: 'loaded' });
+    send({ type: 'render', ...target, frameId, world, local });
+    emit(attempt, { type: 'rendered', frameId, layers: [] });
+    send({ type: 'render', ...target, frameId: frameId + 1, world, local });
+    vi.advanceTimersByTime(250);
+  }
+  expect(workers).toHaveLength(3);
+  expect(parent.postMessage).toHaveBeenLastCalledWith({ ...target, type: 'fallback' }, '*');
+  expect(parent.postMessage.mock.calls.some(([packet]) => packet.type === 'layer_error')).toBe(false);
+});
+
+it('ignores load commands from a window other than the parent', () => {
+  const { workers, send, target } = supervisorFixture();
+  send({ type: 'load', ...target, loadId: 2, layers: [frame('foreign')] }, window);
+  expect(workers).toHaveLength(1);
+  expect(workers[0].terminate).not.toHaveBeenCalled();
+});
+
+it('starts a classic Blob worker from the iframe bootstrap', () => {
+  vi.useFakeTimers();
+  const parent = { postMessage: vi.fn() };
+  const scope = Object.assign(new EventTarget(), { parent, setTimeout, clearTimeout, performance });
+  const Worker = vi.fn(function () { return { postMessage: vi.fn(), terminate: vi.fn() }; });
+  const Channel = vi.fn(function () { return { port1: {}, port2: {} }; });
+  const URL = { createObjectURL: vi.fn(() => 'blob:opaque-worker'), revokeObjectURL: vi.fn() };
+  const script = sandboxHtml().split('<script>')[1].split('</script>')[0];
+  new Function('window', 'Worker', 'MessageChannel', 'URL', script)(scope, Worker, Channel, URL);
+  scope.dispatchEvent(new MessageEvent('message', {
+    source: parent as unknown as Window,
+    data: { type: 'load', connectionId: 1, stackRevision: 1, loadId: 1, layers: [frame('test')] },
+  }));
+  expect(Worker).toHaveBeenCalledExactlyOnceWith('blob:opaque-worker');
 });

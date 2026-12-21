@@ -1,8 +1,35 @@
-import type { World } from '@patchwork/shared';
+import { ALLOWED_DRAW_PROPS, CAPS, type DrawOp, type World } from '@patchwork/shared';
 import {
-  sandboxHtml, type LoadRequest, type RenderedLayer, type RenderLocal,
+  drawArguments, sandboxHtml, validateDrawOp, type LoadRequest, type RenderedLayer, type RenderLocal,
   type RenderRequest, type RenderSource, type SupervisorReply,
 } from './sandboxHtml';
+
+function validateRenderLayers(raw: unknown, expected: RenderSource[]): RenderedLayer[] {
+  if (!Array.isArray(raw) || raw.length > expected.length) return [];
+  const result: RenderedLayer[] = [];
+  let nextIndex = 0;
+  for (const layer of raw) {
+    if (!layer || typeof layer !== 'object') return [];
+    const { layerId, version, bg, fg } = layer;
+    const index = expected.findIndex((source, index) =>
+      index >= nextIndex && source.layerId === layerId && source.version === version,
+    );
+    if (index === -1 || !Array.isArray(bg) || !Array.isArray(fg) || bg.length + fg.length > CAPS.MAX_DRAW_OPS_PER_LAYER) return [];
+    nextIndex = index + 1;
+    const clean: RenderedLayer = { layerId, version, bg: [], fg: [] };
+    for (const key of ['bg', 'fg'] as const) {
+      const operations: unknown[] = key === 'bg' ? bg : fg;
+      const output: DrawOp[] = clean[key];
+      for (const rawOp of operations) {
+        const op = validateDrawOp(rawOp, drawArguments, ALLOWED_DRAW_PROPS);
+        if (!op) return [];
+        output.push(op);
+      }
+    }
+    result.push(clean);
+  }
+  return result;
+}
 
 export class SandboxRenderHost {
   private load?: LoadRequest;
@@ -90,12 +117,12 @@ export class SandboxRenderHost {
         this.loaded = false;
         this.pending = undefined;
         this.layers = [];
-        this.onLayerError(data.layerId, data.version, data.message);
+        this.onLayerError(data.layerId, data.version, typeof data.message === 'string' ? data.message.slice(0, 240) : 'Renderer failed');
         break;
       case 'rendered':
-        if (data.frameId !== this.pending) return;
+        if (this.pending === undefined || data.frameId !== this.pending) return;
         this.pending = undefined;
-        this.layers = data.layers;
+        this.layers = validateRenderLayers(data.layers, this.load.layers);
         break;
     }
   };

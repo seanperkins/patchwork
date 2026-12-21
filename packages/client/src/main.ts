@@ -40,7 +40,7 @@ const meta = new Map<string, MetaUpdate>();
 const ws = new WsClient(onMessage, state => {
   connection.dataset.state = state;
   connection.textContent = state === 'online' ? 'Connected' : state === 'connecting' ? 'Connecting' : 'Offline';
-  if (state === 'connecting' && lobbyScreen.hidden === false) lobby.setNotice('Connecting to the room…');
+  if (state === 'connecting' && !lobbyScreen.hidden) lobby.setNotice('Connecting to the room…');
   if (state === 'offline') {
     prompt.reset();
     if (!playerId) lobby.setNotice('The server could not be reached.');
@@ -108,7 +108,7 @@ function refreshStack(): void {
       clientCode: bundle?.clientCode,
     };
   });
-  stack.update(selected.map(layer => ({ ...layer, clientCode: layer.clientCode ?? '' })), playerId, hostId, phase, settings.mode);
+  stack.update(selected, playerId, hostId, phase, settings.mode);
 
   const enabled = selected.filter(layer => layer.enabled && layer.status === 'active');
   const ready = enabled.every(layer => layer.clientCode !== undefined);
@@ -181,8 +181,10 @@ function onMessage(message: ServerMessage): void {
       invite = new URL('/?room=' + encodeURIComponent(message.roomCode), location.href).href;
       history.replaceState(null, '', invite);
       lobby.joined(message.roomCode, message.providerName, settings, playerId === hostId);
-      lobby.players(Object.values(message.world.players).map(player => ({ ...player, connected: true })), hostId);
-      if (!message.world.players[playerId]) lobby.players([{ id: playerId, name: 'You', color: '#d9ff85', score: 0, connected: true }], hostId);
+      const roster = Object.values(message.world.players).map(player => ({ ...player, connected: true }));
+      if (roster.length === 0) {
+        lobby.players([{ id: playerId, name: 'You', color: '#d9ff85', score: 0, connected: true }], hostId);
+      } else lobby.players(roster, hostId);
       canvas.reset();
       interpolation.flush();
       lastTimelineEpoch = message.timelineEpoch;
@@ -254,10 +256,18 @@ function onMessage(message: ServerMessage): void {
       hud.banner({ text: message.message });
       break;
     case 'room:error':
-      if (gameScreen.hidden) {
-        if (!ws.snapshot) lobby.awaitingRoom();
-        lobby.setNotice(message.message);
-      } else hud.banner({ text: message.message });
+      if (!ws.snapshot) {
+        playerId = hostId = '';
+        phase = 'lobby';
+        turn = { turnId: 0 };
+        manifestFlash = manifest = undefined;
+        sandbox.stage(ws.connectionId, 0, []);
+        interpolation.flush();
+        lobby.awaitingRoom();
+        showPhase();
+      }
+      if (gameScreen.hidden) lobby.setNotice(message.message);
+      else hud.banner({ text: message.message });
       break;
     case 'room:monster_exported': {
       const url = URL.createObjectURL(new Blob([JSON.stringify(message.snapshot, null, 2)], { type: 'application/json' }));
@@ -281,6 +291,7 @@ canvas.element.addEventListener('pointermove', event => {
 });
 
 function frame(now: number): void {
+  requestAnimationFrame(frame);
   const dt = Math.min(0.05, (now - (previousFrame || now)) / 1000);
   previousFrame = now;
   if (!gameScreen.hidden) {
@@ -304,7 +315,6 @@ function frame(now: number): void {
       hud.badges(world.hud);
     }
   }
-  requestAnimationFrame(frame);
 }
 
 window.addEventListener('pointerdown', () => void audio.unlock(), { once: true });

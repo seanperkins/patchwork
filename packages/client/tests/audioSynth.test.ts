@@ -56,3 +56,11 @@ it('silences current and new sounds while muted and supports all ten presets', a
   expect(new Set(tones).size).toBe(10);
   expect(master.gain.value).toBe(1);
 });
+
+it('keeps the exponential gain target positive at Float32 precision', async () => {
+  const { synth, voice } = audioFixture();
+  await synth.unlock();
+  synth.play({ wave: 'sine', freq: 440, duration: 0.1, gain: 1e-60 });
+  const [target] = voice.gain.exponentialRampToValueAtTime.mock.lastCall!;
+  expect(Math.fround(target)).toBeGreaterThan(0);
+});
