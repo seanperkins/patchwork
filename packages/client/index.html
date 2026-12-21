@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#0b0e17">
+    <title>Patchwork</title>
+  </head>
+  <body>
+    <header class="masthead">
+      <a class="wordmark" href="/" aria-label="Patchwork home"><span class="patch-mark" aria-hidden="true"></span>Patchwork</a>
+      <div class="room-bar">
+        <button id="game-invite" class="game-invite" type="button" hidden>Copy Link</button>
+        <span id="connection" class="connection" data-state="offline" role="status">Offline</span>
+      </div>
+    </header>
+    <main>
+      <section id="lobby" class="lobby" aria-labelledby="lobby-title">
+        <div class="lobby-card">
+          <h1 id="lobby-title">Play. <em>Mutate.</em><br>Play again.</h1>
+          <p class="lobby-intro">A multiplayer arcade where every prompt can change the rules.</p>
+          <div id="lobby-controls"></div>
+        </div>
+        <div class="lobby-preview" aria-hidden="true">
+          <div class="preview-arena">
+            <div class="preview-tile tile-violet"></div>
+            <div class="preview-tile tile-mint"></div>
+            <div class="preview-tile tile-pink"></div>
+            <div class="preview-orb"></div>
+            <div class="preview-avatar"><i></i><i></i></div>
+            <div class="preview-avatar avatar-mint"><i></i><i></i></div>
+            <div class="preview-avatar avatar-pink"><i></i><i></i></div>
+          </div>
+        </div>
+      </section>
+      <section id="game" class="game" aria-label="Match" hidden>
+        <div class="play-field">
+          <div id="hud" class="hud" aria-label="Match status"></div>
+          <div class="arena-frame">
+            <canvas id="arena" width="1200" height="750" aria-label="Patchwork arena" tabindex="0"></canvas>
+          </div>
+          <div id="prompt"></div>
+          <p class="controls-hint">WASD / arrows to move <span>Space to jump</span> <span>X to act</span></p>
+        </div>
+        <aside id="stack" class="stack-sidebar" aria-label="Mutation controls"></aside>
+      </section>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
