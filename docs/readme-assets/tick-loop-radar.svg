@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 205" width="1200" height="205" role="img" aria-label="Patchwork 30Hz 3-Phase Server Tick Engine">
+  <defs>
+    <style>
+      .h { font-family: system-ui, -apple-system, Segoe UI, sans-serif; font-size: 16px; font-weight: 900; letter-spacing: 0.5px; }
+      .t { font-family: system-ui, -apple-system, Segoe UI, sans-serif; font-size: 13px; font-weight: 900; }
+      .m { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.5px; font-weight: 700; }
+      .s { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; font-weight: 600; }
+      .scan { animation: sweep 2.8s linear infinite; }
+      @keyframes sweep {
+        0% { transform: translateX(0px); }
+        100% { transform: translateX(1110px); }
+      }
+    </style>
+  </defs>
+
+  <rect x="2" y="2" width="1196" height="201" rx="16" fill="#0b0e17" stroke="#2d354c" stroke-width="2"/>
+  <text x="26" y="34" fill="#f3f4ff" class="h">30HZ AUTHORITATIVE 3-PHASE TICK ENGINE</text>
+  <text x="1174" y="34" text-anchor="end" fill="#d8fa82" class="m">dt = 33.33ms · TOTAL STACK BUDGET p95 &lt;= 20ms</text>
+
+  <!-- Phase 1 -->
+  <rect x="26" y="52" width="262" height="104" rx="10" fill="#141a2a" stroke="#c1adff" stroke-width="1.8"/>
+  <text x="40" y="74" fill="#c1adff" class="m">PHASE 1 · QUICKJS</text>
+  <text x="40" y="94" fill="#f3f4ff" class="t">beforeMove(world, dt, inputs, api)</text>
+  <text x="40" y="114" fill="#a9b4ce" class="s">• Runs on cloned per-tick inputs</text>
+  <text x="40" y="130" fill="#a9b4ce" class="s">• Invert controls, freeze, dash hijack</text>
+  <text x="40" y="146" fill="#c1adff" class="s">• Reconciles inputs + api.* commands</text>
+
+  <!-- Arrow 1 -->
+  <path d="M 294 104 L 316 104" stroke="#77f2cc" stroke-width="2.5"/>
+  <polygon points="320,104 311,99 311,109" fill="#77f2cc"/>
+
+  <!-- Phase 2 -->
+  <rect x="324" y="52" width="268" height="104" rx="10" fill="#141a2a" stroke="#d8fa82" stroke-width="1.8"/>
+  <text x="338" y="74" fill="#d8fa82" class="m">PHASE 2 · IMMORTAL SHELL</text>
+  <text x="338" y="94" fill="#f3f4ff" class="t">Authoritative Base Physics</text>
+  <text x="338" y="114" fill="#a9b4ce" class="s">• Compose reversible layerMods</text>
+  <text x="338" y="130" fill="#a9b4ce" class="s">• Gravity, drag, coyote time, bounce</text>
+  <text x="338" y="146" fill="#d8fa82" class="s">• Hazards (20 DPS), bumps, respawns</text>
+
+  <!-- Arrow 2 -->
+  <path d="M 598 104 L 620 104" stroke="#77f2cc" stroke-width="2.5"/>
+  <polygon points="624,104 615,99 615,109" fill="#77f2cc"/>
+
+  <!-- Phase 3 -->
+  <rect x="628" y="52" width="262" height="104" rx="10" fill="#141a2a" stroke="#2bd9ff" stroke-width="1.8"/>
+  <text x="642" y="74" fill="#2bd9ff" class="m">PHASE 3 · QUICKJS</text>
+  <text x="642" y="94" fill="#f3f4ff" class="t">update(world, dt, inputs, api)</text>
+  <text x="642" y="114" fill="#a9b4ce" class="s">• Spawn entities, patrol, score, damage</text>
+  <text x="642" y="130" fill="#a9b4ce" class="s">• Queue SFX, particles, shake, banners</text>
+  <text x="642" y="146" fill="#2bd9ff" class="s">• Finite check (NaN = instant quarantine)</text>
+
+  <!-- Arrow 3 -->
+  <path d="M 896 104 L 918 104" stroke="#77f2cc" stroke-width="2.5"/>
+  <polygon points="922,104 913,99 913,109" fill="#77f2cc"/>
+
+  <!-- Phase 4 -->
+  <rect x="926" y="52" width="248" height="104" rx="10" fill="#141a2a" stroke="#77f2cc" stroke-width="1.8"/>
+  <text x="940" y="74" fill="#77f2cc" class="m">BROADCAST · WS</text>
+  <text x="940" y="94" fill="#f3f4ff" class="t">Quantized Tuple Delta</text>
+  <text x="940" y="114" fill="#a9b4ce" class="s">• Per-client static revision tracking</text>
+  <text x="940" y="130" fill="#a9b4ce" class="s">• Backpressure skip (&gt; 64 KB buffer)</text>
+  <text x="940" y="146" fill="#77f2cc" class="s">• Auto keyframe (&lt;= 96 KB) on epoch</text>
+
+  <!-- Animated Tick Progress Bar -->
+  <rect x="26" y="172" width="1148" height="14" rx="7" fill="#13192a" stroke="#2d354c"/>
+  <rect x="28" y="174" width="38" height="10" rx="5" fill="#d8fa82" class="scan"/>
+</svg>

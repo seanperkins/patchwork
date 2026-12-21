@@ -1,0 +1,235 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 580" width="1200" height="580" role="img" aria-label="Patchwork Immortal Shell vs Sandboxed Turn Layers architecture">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0e17"/>
+      <stop offset="50%" stop-color="#101627"/>
+      <stop offset="100%" stop-color="#0b0e17"/>
+    </linearGradient>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M 28 0 L 0 0 0 28" fill="none" stroke="#1e2740" stroke-width="0.7" opacity="0.55"/>
+    </pattern>
+    <pattern id="hazard" width="14" height="14" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+      <rect width="7" height="14" fill="#ff5a00" opacity="0.16"/>
+    </pattern>
+    <linearGradient id="wireRight" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#d8fa82"/>
+      <stop offset="100%" stop-color="#77f2cc"/>
+    </linearGradient>
+    <linearGradient id="wireLeft" x1="1" y1="0" x2="0" y2="0">
+      <stop offset="0%" stop-color="#c1adff"/>
+      <stop offset="100%" stop-color="#ff6bc1"/>
+    </linearGradient>
+    <filter id="glowLime" x="-20%" y="-20%" width="140%" height="140%">
+      <feGaussianBlur stdDeviation="3" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <style>
+      .h1 { font-family: system-ui, -apple-system, Segoe UI, sans-serif; font-size: 20px; font-weight: 900; letter-spacing: 0.6px; }
+      .h2 { font-family: system-ui, -apple-system, Segoe UI, sans-serif; font-size: 14px; font-weight: 800; letter-spacing: 0.4px; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 700; }
+      .small { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; font-weight: 600; }
+      .flowR { stroke-dasharray: 10 8; animation: dashR 1.1s linear infinite; }
+      .flowL { stroke-dasharray: 10 8; animation: dashL 1.3s linear infinite; }
+      .beat1 { animation: hb 1.2s ease-in-out infinite; }
+      .beat2 { animation: hb 1.2s ease-in-out 0.25s infinite; }
+      .beat3 { animation: hb 1.2s ease-in-out 0.5s infinite; }
+      .beat4 { animation: hb 1.2s ease-in-out 0.75s infinite; }
+      .eq1 { animation: eq 0.7s ease-in-out infinite; transform-box: fill-box; transform-origin: center bottom; }
+      .eq2 { animation: eq 0.55s ease-in-out 0.15s infinite; transform-box: fill-box; transform-origin: center bottom; }
+      .eq3 { animation: eq 0.85s ease-in-out 0.3s infinite; transform-box: fill-box; transform-origin: center bottom; }
+      .eq4 { animation: eq 0.6s ease-in-out 0.1s infinite; transform-box: fill-box; transform-origin: center bottom; }
+      .eq5 { animation: eq 0.75s ease-in-out 0.2s infinite; transform-box: fill-box; transform-origin: center bottom; }
+      @keyframes dashR { from { stroke-dashoffset: 36; } to { stroke-dashoffset: 0; } }
+      @keyframes dashL { from { stroke-dashoffset: 0; } to { stroke-dashoffset: 36; } }
+      @keyframes hb { 0%, 100% { opacity: 1; } 50% { opacity: 0.28; } }
+      @keyframes eq { 0%, 100% { transform: scaleY(0.35); } 50% { transform: scaleY(1); } }
+    </style>
+  </defs>
+
+  <!-- Canvas Frame -->
+  <rect x="2" y="2" width="1196" height="576" rx="18" fill="url(#bgGrad)" stroke="#2d354c" stroke-width="2"/>
+  <rect x="2" y="2" width="1196" height="576" rx="18" fill="url(#grid)"/>
+
+  <!-- Header Bar -->
+  <rect x="24" y="20" width="1152" height="48" rx="10" fill="#141a2a" stroke="#2d354c" stroke-width="1.5"/>
+  <rect x="38" y="33" width="10" height="10" rx="2" fill="#d8fa82"/>
+  <rect x="50" y="33" width="10" height="10" rx="2" fill="#c1adff"/>
+  <rect x="38" y="45" width="10" height="10" rx="2" fill="#77f2cc"/>
+  <text x="72" y="50" fill="#f3f4ff" class="h1">IMMORTAL SHELL  vs.  SANDBOXED TURN LAYERS</text>
+  <rect x="855" y="30" width="308" height="28" rx="7" fill="#0d1220" stroke="#77f2cc" stroke-opacity="0.6"/>
+  <text x="1009" y="48" text-anchor="middle" fill="#77f2cc" class="mono">SERVER-AUTHORITATIVE · ZERO-RELOAD HOT SWAP</text>
+
+  <!-- LEFT FORTRESS: SERVER IMMORTAL SHELL -->
+  <rect x="24" y="84" width="490" height="472" rx="14" fill="#121828" stroke="#d8fa82" stroke-width="2"/>
+  <rect x="24" y="84" width="490" height="36" rx="14" fill="#1c2716"/>
+  <rect x="24" y="106" width="490" height="14" fill="#1c2716"/>
+  <text x="42" y="108" fill="#d8fa82" class="h2">SERVER IMMORTAL SHELL (Node 24 · Never Edited by AI)</text>
+
+  <!-- RoomManager & Checkpoints -->
+  <rect x="42" y="134" width="222" height="114" rx="10" fill="#0d1220" stroke="#3c4760" stroke-width="1.5"/>
+  <text x="56" y="156" fill="#f3f4ff" class="h2">RoomManager</text>
+  <text x="56" y="175" fill="#a9b4ce" class="small">• Serialized mutation queue</text>
+  <text x="56" y="191" fill="#a9b4ce" class="small">• turnId / stackRev / epoch</text>
+  <text x="56" y="207" fill="#a9b4ce" class="small">• 128-bit reconnect tokens</text>
+  <text x="56" y="223" fill="#d8fa82" class="small">• Max 32 rooms · 16 players</text>
+  <text x="56" y="239" fill="#77f2cc" class="small">• 10-slot Undo ring buffer</text>
+
+  <!-- SharedArrayBuffer Watchdog -->
+  <rect x="278" y="134" width="218" height="114" rx="10" fill="#0d1220" stroke="#77f2cc" stroke-opacity="0.7" stroke-width="1.5"/>
+  <text x="292" y="156" fill="#77f2cc" class="h2">SAB Watchdog (Atomics)</text>
+  <text x="292" y="174" fill="#a9b4ce" class="small">Int32Array(4) · 250ms stall kill</text>
+  <g transform="translate(292 186)">
+    <rect x="0" y="0" width="44" height="44" rx="6" fill="#152424" stroke="#77f2cc"/>
+    <circle cx="22" cy="14" r="4" fill="#d8fa82" class="beat1"/>
+    <text x="22" y="34" text-anchor="middle" fill="#f3f4ff" class="small">SEQ</text>
+
+    <rect x="49" y="0" width="44" height="44" rx="6" fill="#1b1c30" stroke="#c1adff"/>
+    <circle cx="71" cy="14" r="4" fill="#c1adff" class="beat2"/>
+    <text x="71" y="34" text-anchor="middle" fill="#f3f4ff" class="small">IDX</text>
+
+    <rect x="98" y="0" width="44" height="44" rx="6" fill="#261922" stroke="#ff6bc1"/>
+    <circle cx="120" cy="14" r="4" fill="#ff6bc1" class="beat3"/>
+    <text x="120" y="34" text-anchor="middle" fill="#f3f4ff" class="small">HOOK</text>
+
+    <rect x="147" y="0" width="44" height="44" rx="6" fill="#182519" stroke="#d8fa82"/>
+    <circle cx="169" cy="14" r="4" fill="#77f2cc" class="beat4"/>
+    <text x="169" y="34" text-anchor="middle" fill="#f3f4ff" class="small">RDY</text>
+  </g>
+
+  <!-- SimWorker Box -->
+  <rect x="42" y="264" width="454" height="274" rx="12" fill="#0d1220" stroke="#c1adff" stroke-width="1.5"/>
+  <text x="58" y="288" fill="#c1adff" class="h2">SimWorker Thread (worker_threads · env: {})</text>
+  <text x="58" y="305" fill="#a9b4ce" class="small">Base 30Hz physics · layerMods · api.* command reconciler · NaN sanitizer</text>
+
+  <!-- QUICKJS-WASM CAGE -->
+  <rect x="58" y="320" width="422" height="148" rx="10" fill="url(#hazard)" stroke="#ff5a00" stroke-width="2" stroke-dasharray="6 4"/>
+  <rect x="70" y="332" width="398" height="26" rx="5" fill="#281410" stroke="#ff5a00" stroke-opacity="0.8"/>
+  <text x="269" y="349" text-anchor="middle" fill="#ffb703" class="small">QUICKJS-WASM CAGE · 32 MB · 50ms IRQ · 0 NODE GLOBALS</text>
+
+  <!-- Stacked Turn Layers -->
+  <g transform="translate(72 368)">
+    <rect x="0" y="0" width="124" height="84" rx="8" fill="#141a2a" stroke="#ff5a00" stroke-width="1.5"/>
+    <text x="62" y="20" text-anchor="middle" fill="#ff5a00" class="mono">LAYER #1</text>
+    <text x="62" y="38" text-anchor="middle" fill="#f3f4ff" class="small">Floor is Lava</text>
+    <text x="62" y="56" text-anchor="middle" fill="#a9b4ce" class="small">setup / update</text>
+    <text x="62" y="72" text-anchor="middle" fill="#ffb703" class="small">state &lt;= 8 KB</text>
+
+    <rect x="136" y="0" width="124" height="84" rx="8" fill="#141a2a" stroke="#2bd9ff" stroke-width="1.5"/>
+    <text x="198" y="20" text-anchor="middle" fill="#2bd9ff" class="mono">LAYER #2</text>
+    <text x="198" y="38" text-anchor="middle" fill="#f3f4ff" class="small">Laser Sharks</text>
+    <text x="198" y="56" text-anchor="middle" fill="#a9b4ce" class="small">beforeMove / upd</text>
+    <text x="198" y="72" text-anchor="middle" fill="#77f2cc" class="small">api.damage cap</text>
+
+    <rect x="272" y="0" width="124" height="84" rx="8" fill="#141a2a" stroke="#c1adff" stroke-width="1.5"/>
+    <text x="334" y="20" text-anchor="middle" fill="#c1adff" class="mono">LAYER #N..30</text>
+    <text x="334" y="38" text-anchor="middle" fill="#f3f4ff" class="small">Black Hole</text>
+    <text x="334" y="56" text-anchor="middle" fill="#a9b4ce" class="small">player.name</text>
+    <text x="334" y="72" text-anchor="middle" fill="#ff6bc1" class="small">STRIPPED</text>
+  </g>
+
+  <!-- Protected Shell Strip -->
+  <rect x="58" y="480" width="422" height="44" rx="8" fill="#15201a" stroke="#77f2cc" stroke-opacity="0.6"/>
+  <text x="269" y="499" text-anchor="middle" fill="#77f2cc" class="mono">SHELL-OWNED PROTECTED FIELDS</text>
+  <text x="269" y="515" text-anchor="middle" fill="#a9b4ce" class="small">hp · score · alive · arena · entities[] -&gt; rate-capped api.* only</text>
+
+  <!-- CENTER: ANIMATED WEBSOCKET HIGHWAY -->
+  <g>
+    <!-- Outbound Server -> Client -->
+    <line x1="518" y1="215" x2="682" y2="215" stroke="#223042" stroke-width="6" stroke-linecap="round"/>
+    <line x1="518" y1="215" x2="682" y2="215" stroke="url(#wireRight)" stroke-width="3" stroke-linecap="round" class="flowR"/>
+    <polygon points="686,215 674,208 674,222" fill="#77f2cc"/>
+    <circle r="5" fill="#d8fa82" filter="url(#glowLime)">
+      <animateMotion dur="1.6s" repeatCount="indefinite" path="M520,215 L680,215"/>
+    </circle>
+
+    <rect x="530" y="150" width="140" height="54" rx="8" fill="#141a2a" stroke="#d8fa82" stroke-opacity="0.7"/>
+    <text x="600" y="170" text-anchor="middle" fill="#d8fa82" class="mono">world:tick 30Hz</text>
+    <text x="600" y="185" text-anchor="middle" fill="#a9b4ce" class="small">quantized tuples</text>
+    <text x="600" y="198" text-anchor="middle" fill="#77f2cc" class="small">&lt;= 32 KB / keyframe</text>
+
+    <!-- Bundle drop -->
+    <line x1="518" y1="322" x2="682" y2="322" stroke="#223042" stroke-width="6" stroke-linecap="round"/>
+    <line x1="518" y1="322" x2="682" y2="322" stroke="#2bd9ff" stroke-width="3" stroke-linecap="round" class="flowR"/>
+    <polygon points="686,322 674,315 674,329" fill="#2bd9ff"/>
+    <circle r="4.5" fill="#2bd9ff">
+      <animateMotion dur="2.1s" repeatCount="indefinite" path="M520,322 L680,322"/>
+    </circle>
+
+    <rect x="530" y="256" width="140" height="54" rx="8" fill="#141a2a" stroke="#2bd9ff" stroke-opacity="0.7"/>
+    <text x="600" y="276" text-anchor="middle" fill="#2bd9ff" class="mono">layer:bundle</text>
+    <text x="600" y="291" text-anchor="middle" fill="#a9b4ce" class="small">stripped client ESM</text>
+    <text x="600" y="304" text-anchor="middle" fill="#c1adff" class="small">+ layer:manifest</text>
+
+    <!-- Inbound Client -> Server -->
+    <line x1="518" y1="432" x2="682" y2="432" stroke="#223042" stroke-width="6" stroke-linecap="round"/>
+    <line x1="518" y1="432" x2="682" y2="432" stroke="url(#wireLeft)" stroke-width="3" stroke-linecap="round" class="flowL"/>
+    <polygon points="514,432 526,425 526,439" fill="#ff6bc1"/>
+    <circle r="4.5" fill="#ff6bc1">
+      <animateMotion dur="1.4s" repeatCount="indefinite" path="M680,432 L520,432"/>
+    </circle>
+
+    <rect x="530" y="446" width="140" height="54" rx="8" fill="#141a2a" stroke="#ff6bc1" stroke-opacity="0.7"/>
+    <text x="600" y="466" text-anchor="middle" fill="#ff6bc1" class="mono">player:input</text>
+    <text x="600" y="481" text-anchor="middle" fill="#a9b4ce" class="small">WASD · Jump · Aim</text>
+    <text x="600" y="494" text-anchor="middle" fill="#c1adff" class="small">+ secret prompt</text>
+  </g>
+
+  <!-- RIGHT FORTRESS: CLIENT IMMORTAL SHELL -->
+  <rect x="686" y="84" width="490" height="472" rx="14" fill="#121828" stroke="#77f2cc" stroke-width="2"/>
+  <rect x="686" y="84" width="490" height="36" rx="14" fill="#132528"/>
+  <rect x="686" y="106" width="490" height="14" fill="#132528"/>
+  <text x="704" y="108" fill="#77f2cc" class="h2">CLIENT IMMORTAL SHELL (Vite SPA · Never Reloads)</text>
+
+  <!-- Host Canvas + 60fps Interpolator -->
+  <rect x="704" y="134" width="268" height="114" rx="10" fill="#0d1220" stroke="#3c4760" stroke-width="1.5"/>
+  <text x="718" y="156" fill="#f3f4ff" class="h2">Host &lt;canvas&gt; + 60fps Engine</text>
+  <text x="718" y="175" fill="#a9b4ce" class="small">• 1200x750 Canvas 2D shell</text>
+  <text x="718" y="191" fill="#a9b4ce" class="small">• Snapshot interpolator + epoch flush</text>
+  <text x="718" y="207" fill="#a9b4ce" class="small">• Particle bursts + camera shake</text>
+  <text x="718" y="223" fill="#d8fa82" class="small">• textContent-only HUD &amp; Mod Stack</text>
+  <text x="718" y="239" fill="#77f2cc" class="small">• Atomic frame-boundary swap</text>
+
+  <!-- Web Audio Synth -->
+  <rect x="986" y="134" width="172" height="114" rx="10" fill="#0d1220" stroke="#ff6bc1" stroke-opacity="0.7" stroke-width="1.5"/>
+  <text x="1000" y="156" fill="#ff6bc1" class="h2">Web Audio Synth</text>
+  <text x="1000" y="173" fill="#a9b4ce" class="small">10 presets + limiter</text>
+  <g transform="translate(1008 184)">
+    <rect x="0" y="8" width="16" height="44" rx="3" fill="#d8fa82" class="eq1"/>
+    <rect x="26" y="2" width="16" height="50" rx="3" fill="#77f2cc" class="eq2"/>
+    <rect x="52" y="12" width="16" height="40" rx="3" fill="#c1adff" class="eq3"/>
+    <rect x="78" y="4" width="16" height="48" rx="3" fill="#2bd9ff" class="eq4"/>
+    <rect x="104" y="10" width="16" height="42" rx="3" fill="#ff6bc1" class="eq5"/>
+  </g>
+
+  <!-- NULL-ORIGIN IFRAME SANDBOX -->
+  <rect x="704" y="264" width="454" height="274" rx="12" fill="#0d1220" stroke="#2bd9ff" stroke-width="1.5"/>
+  <text x="720" y="288" fill="#2bd9ff" class="h2">Null-Origin &lt;iframe sandbox="allow-scripts"&gt;</text>
+  <text x="720" y="305" fill="#a9b4ce" class="small">CSP: connect-src 'none' · 1.5s import watchdog · 250ms render watchdog</text>
+
+  <!-- Render Worker Cage -->
+  <rect x="720" y="320" width="422" height="148" rx="10" fill="url(#hazard)" stroke="#c1adff" stroke-width="2" stroke-dasharray="6 4"/>
+  <rect x="732" y="332" width="398" height="26" rx="5" fill="#1e1730" stroke="#c1adff" stroke-opacity="0.8"/>
+  <text x="931" y="349" text-anchor="middle" fill="#c1adff" class="mono">RENDER WORKER · VIRTUAL CtxRecorder (NO DOM / NO FETCH)</text>
+
+  <g transform="translate(734 368)">
+    <rect x="0" y="0" width="186" height="84" rx="8" fill="#141a2a" stroke="#77f2cc" stroke-width="1.5"/>
+    <text x="93" y="22" text-anchor="middle" fill="#77f2cc" class="mono">renderBg() + render()</text>
+    <text x="93" y="42" text-anchor="middle" fill="#a9b4ce" class="small">base64 data: ESM import</text>
+    <text x="93" y="58" text-anchor="middle" fill="#a9b4ce" class="small">isolated layerState only</text>
+    <text x="93" y="74" text-anchor="middle" fill="#d8fa82" class="small">zero unrevealed metadata</text>
+
+    <path d="M 192 42 L 210 42" stroke="#d8fa82" stroke-width="2.5" stroke-linecap="round"/>
+    <polygon points="214,42 206,37 206,47" fill="#d8fa82"/>
+
+    <rect x="218" y="0" width="176" height="84" rx="8" fill="#141a2a" stroke="#d8fa82" stroke-width="1.5"/>
+    <text x="306" y="22" text-anchor="middle" fill="#d8fa82" class="mono">DRAW OP STREAM</text>
+    <text x="306" y="42" text-anchor="middle" fill="#f3f4ff" class="small">&lt;= 1,000 ops / layer</text>
+    <text x="306" y="58" text-anchor="middle" fill="#a9b4ce" class="small">finite coords verified</text>
+    <text x="306" y="74" text-anchor="middle" fill="#ff6bc1" class="small">replayed on Host Canvas</text>
+  </g>
+
+  <!-- Quorum Quarantine Strip -->
+  <rect x="720" y="480" width="422" height="44" rx="8" fill="#231624" stroke="#ff6bc1" stroke-opacity="0.6"/>
+  <text x="931" y="499" text-anchor="middle" fill="#ff6bc1" class="mono">FAULT ATTRIBUTION + ROOM QUORUM QUARANTINE</text>
+  <text x="931" y="515" text-anchor="middle" fill="#a9b4ce" class="small">Stall/crash kills worker, skips culprit · &gt;=50% reports = room disable</text>
+</svg>

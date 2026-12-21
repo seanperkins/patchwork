@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 54" width="1200" height="54" role="img" aria-label="Patchwork live vitals ticker">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0b0e17"/>
+      <stop offset="50%" stop-color="#13192a"/>
+      <stop offset="100%" stop-color="#0b0e17"/>
+    </linearGradient>
+    <linearGradient id="edgeFadeL" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0b0e17" stop-opacity="1"/>
+      <stop offset="100%" stop-color="#0b0e17" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="edgeFadeR" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#0b0e17" stop-opacity="0"/>
+      <stop offset="100%" stop-color="#0b0e17" stop-opacity="1"/>
+    </linearGradient>
+    <clipPath id="trackClip">
+      <rect x="86" y="4" width="1028" height="46" rx="6"/>
+    </clipPath>
+    <style>
+      .t { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 13px; font-weight: 800; letter-spacing: 1.5px; }
+      .badge { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 900; letter-spacing: 1.4px; }
+      .scroll { animation: marquee 24s linear infinite; }
+      .blink { animation: pulse 1.2s ease-in-out infinite; }
+      @keyframes marquee {
+        0% { transform: translateX(0px); }
+        100% { transform: translateX(-1460px); }
+      }
+      @keyframes pulse {
+        0%, 100% { opacity: 1; }
+        50% { opacity: 0.25; }
+      }
+    </style>
+  </defs>
+
+  <rect x="1" y="1" width="1198" height="52" rx="12" fill="url(#bg)" stroke="#2d354c" stroke-width="2"/>
+  <rect x="3" y="3" width="1194" height="48" rx="10" fill="none" stroke="#d8fa82" stroke-opacity="0.14" stroke-width="1"/>
+
+  <!-- Left LIVE pill -->
+  <rect x="14" y="13" width="64" height="28" rx="7" fill="#1b260d" stroke="#d8fa82" stroke-width="1.5"/>
+  <circle cx="28" cy="27" r="4.5" fill="#d8fa82" class="blink"/>
+  <text x="39" y="31" fill="#d8fa82" class="badge">LIVE</text>
+
+  <!-- Scrolling track -->
+  <g clip-path="url(#trackClip)">
+    <g class="scroll">
+      <text x="96" y="32" class="t">
+        <tspan fill="#d8fa82">0 PAGE RELOADS</tspan>
+        <tspan fill="#48557a">  ///  </tspan>
+        <tspan fill="#77f2cc">30HZ QUICKJS-WASM SANDBOX</tspan>
+        <tspan fill="#48557a">  ///  </tspan>
+        <tspan fill="#c1adff">NULL-ORIGIN RENDER IFRAME</tspan>
+        <tspan fill="#48557a">  ///  </tspan>
+        <tspan fill="#ff5a00">3-GATE PRE-FLIGHT + AUTO-REPAIR</tspan>
+        <tspan fill="#48557a">  ///  </tspan>
+        <tspan fill="#2bd9ff">30 STACKABLE MUTATIONS</tspan>
+        <tspan fill="#48557a">  ///  </tspan>
+        <tspan fill="#ff6bc1">10-CHECKPOINT ATOMIC UNDO</tspan>
+        <tspan fill="#48557a">  ///  </tspan>
+        <tspan fill="#ffd166">PORTABLE .PATCHWORK.JSON MONSTERS</tspan>
+        <tspan fill="#48557a">  ///  </tspan>
+      </text>
+      <text x="1556" y="32" class="t">
+        <tspan fill="#d8fa82">0 PAGE RELOADS</tspan>
+        <tspan fill="#48557a">  ///  </tspan>
+        <tspan fill="#77f2cc">30HZ QUICKJS-WASM SANDBOX</tspan>
+        <tspan fill="#48557a">  ///  </tspan>
+        <tspan fill="#c1adff">NULL-ORIGIN RENDER IFRAME</tspan>
+        <tspan fill="#48557a">  ///  </tspan>
+        <tspan fill="#ff5a00">3-GATE PRE-FLIGHT + AUTO-REPAIR</tspan>
+        <tspan fill="#48557a">  ///  </tspan>
+        <tspan fill="#2bd9ff">30 STACKABLE MUTATIONS</tspan>
+        <tspan fill="#48557a">  ///  </tspan>
+        <tspan fill="#ff6bc1">10-CHECKPOINT ATOMIC UNDO</tspan>
+        <tspan fill="#48557a">  ///  </tspan>
+        <tspan fill="#ffd166">PORTABLE .PATCHWORK.JSON MONSTERS</tspan>
+        <tspan fill="#48557a">  ///  </tspan>
+      </text>
+    </g>
+    <rect x="86" y="4" width="42" height="46" fill="url(#edgeFadeL)"/>
+    <rect x="1072" y="4" width="42" height="46" fill="url(#edgeFadeR)"/>
+  </g>
+
+  <!-- Right 30HZ pill -->
+  <rect x="1122" y="13" width="64" height="28" rx="7" fill="#171f36" stroke="#77f2cc" stroke-width="1.5"/>
+  <text x="1154" y="31" text-anchor="middle" fill="#77f2cc" class="badge">30HZ</text>
+</svg>
