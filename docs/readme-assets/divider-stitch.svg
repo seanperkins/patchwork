@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 28" width="1200" height="28" role="img" aria-hidden="true">
+  <defs>
+    <linearGradient id="stitchGrad" gradientUnits="userSpaceOnUse" x1="20" y1="14" x2="1180" y2="14">
+      <stop offset="0%" stop-color="#0b0e17" stop-opacity="0"/>
+      <stop offset="15%" stop-color="#c1adff"/>
+      <stop offset="50%" stop-color="#d8fa82"/>
+      <stop offset="85%" stop-color="#77f2cc"/>
+      <stop offset="100%" stop-color="#0b0e17" stop-opacity="0"/>
+    </linearGradient>
+    <style>
+      .dash { stroke-dasharray: 14 10; animation: sew 2.4s linear infinite; }
+      .diamond { animation: glow 2.4s ease-in-out infinite; }
+      @keyframes sew {
+        from { stroke-dashoffset: 48; }
+        to { stroke-dashoffset: 0; }
+      }
+      @keyframes glow {
+        0%, 100% { opacity: 0.65; }
+        50% { opacity: 1; }
+      }
+    </style>
+  </defs>
+  <line x1="20" y1="14" x2="555" y2="14" stroke="url(#stitchGrad)" stroke-width="2.5" stroke-linecap="round" class="dash"/>
+  <line x1="645" y1="14" x2="1180" y2="14" stroke="url(#stitchGrad)" stroke-width="2.5" stroke-linecap="round" class="dash"/>
+  <g transform="translate(600 14)" class="diamond">
+    <rect x="-12" y="-7" width="8" height="8" rx="1.5" fill="#d8fa82" transform="rotate(-10)"/>
+    <rect x="-2" y="-7" width="8" height="8" rx="1.5" fill="#c1adff" transform="rotate(-10)"/>
+    <rect x="-12" y="2" width="8" height="8" rx="1.5" fill="#77f2cc" transform="rotate(-10)"/>
+    <rect x="14" y="-3" width="6" height="6" rx="1" fill="#ff6bc1" transform="rotate(45)"/>
+    <rect x="-22" y="-3" width="6" height="6" rx="1" fill="#2bd9ff" transform="rotate(45)"/>
+  </g>
+</svg>

@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 355" width="1200" height="355" role="img" aria-label="Patchwork 3-Gate Pre-Flight Pipeline and Auto-Repair Loop">
+  <defs>
+    <linearGradient id="pbg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b0e17"/>
+      <stop offset="100%" stop-color="#121829"/>
+    </linearGradient>
+    <style>
+      .title { font-family: system-ui, -apple-system, Segoe UI, sans-serif; font-size: 18px; font-weight: 900; letter-spacing: 0.6px; }
+      .cardH { font-family: system-ui, -apple-system, Segoe UI, sans-serif; font-size: 13px; font-weight: 900; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 700; }
+      .sub { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10px; font-weight: 600; }
+      .belt { stroke-dasharray: 10 8; animation: moveBelt 1s linear infinite; }
+      .repair { stroke-dasharray: 8 6; animation: moveBack 1.3s linear infinite; }
+      .led { animation: blink 1.4s ease-in-out infinite; }
+      @keyframes moveBelt { from { stroke-dashoffset: 36; } to { stroke-dashoffset: 0; } }
+      @keyframes moveBack { from { stroke-dashoffset: 0; } to { stroke-dashoffset: 28; } }
+      @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.3; } }
+    </style>
+  </defs>
+
+  <rect x="2" y="2" width="1196" height="351" rx="16" fill="url(#pbg)" stroke="#2d354c" stroke-width="2"/>
+
+  <!-- Header -->
+  <text x="28" y="38" fill="#f3f4ff" class="title">THE 3-GATE PRE-FLIGHT GAUNTLET</text>
+  <text x="28" y="56" fill="#a9b4ce" class="sub">Every AI-generated mutation (and every imported .patchwork.json layer) must survive AST checks, 65 simulated ticks, and render tests before touching the live room.</text>
+  <rect x="975" y="18" width="198" height="28" rx="7" fill="#1b260d" stroke="#d8fa82"/>
+  <text x="1074" y="36" text-anchor="middle" fill="#d8fa82" class="mono">60s COOKING DEADLINE</text>
+
+  <!-- Main Conveyor Spine -->
+  <line x1="168" y1="158" x2="1028" y2="158" stroke="#24304a" stroke-width="8" stroke-linecap="round"/>
+  <line x1="168" y1="158" x2="1028" y2="158" stroke="#77f2cc" stroke-width="3" stroke-linecap="round" class="belt"/>
+
+  <!-- Animated Code Packet -->
+  <circle r="6" fill="#d8fa82">
+    <animateMotion dur="3.6s" repeatCount="indefinite" path="M168,158 L1028,158"/>
+  </circle>
+  <circle r="5" fill="#2bd9ff">
+    <animateMotion dur="3.6s" begin="1.8s" repeatCount="indefinite" path="M168,158 L1028,158"/>
+  </circle>
+
+  <!-- STAGE 0: PROMPT -->
+  <rect x="24" y="84" width="166" height="148" rx="12" fill="#141a2a" stroke="#c1adff" stroke-width="2"/>
+  <rect x="34" y="94" width="76" height="20" rx="5" fill="#231c3d"/>
+  <text x="72" y="108" text-anchor="middle" fill="#c1adff" class="sub">INPUT</text>
+  <text x="36" y="134" fill="#f3f4ff" class="cardH">Secret Prompt</text>
+  <text x="36" y="152" fill="#d8fa82" class="sub">"laser sharks"</text>
+  <text x="36" y="172" fill="#a9b4ce" class="sub">• &lt;= 240 chars</text>
+  <text x="36" y="187" fill="#a9b4ce" class="sub">• 64-bit nonce wrap</text>
+  <text x="36" y="202" fill="#a9b4ce" class="sub">• 0 player names</text>
+  <text x="36" y="217" fill="#77f2cc" class="sub">• mock|api|local|cli</text>
+
+  <!-- STAGE 1: GATE 1 -->
+  <rect x="220" y="84" width="224" height="148" rx="12" fill="#141a2a" stroke="#2bd9ff" stroke-width="2"/>
+  <rect x="230" y="94" width="74" height="20" rx="5" fill="#122836"/>
+  <text x="267" y="108" text-anchor="middle" fill="#2bd9ff" class="sub">GATE 1</text>
+  <text x="430" y="108" text-anchor="end" fill="#77f2cc" class="sub">~20ms</text>
+  <text x="232" y="134" fill="#f3f4ff" class="cardH">AST Guard + Dual esbuild</text>
+  <text x="232" y="154" fill="#a9b4ce" class="sub">• Two-pass scope-aware acorn</text>
+  <text x="232" y="170" fill="#a9b4ce" class="sub">• Bans eval/fetch/process/DOM</text>
+  <text x="232" y="186" fill="#a9b4ce" class="sub">• Bans top-level let/var &amp; async</text>
+  <text x="232" y="202" fill="#a9b4ce" class="sub">• Splits server CJS + client ESM</text>
+  <text x="232" y="218" fill="#2bd9ff" class="sub">• Strips meta + comments (&lt;=16KB)</text>
+
+  <!-- STAGE 2: GATE 2 -->
+  <rect x="474" y="84" width="280" height="148" rx="12" fill="#141a2a" stroke="#ffb703" stroke-width="2"/>
+  <rect x="484" y="94" width="74" height="20" rx="5" fill="#2c2210"/>
+  <text x="521" y="108" text-anchor="middle" fill="#ffb703" class="sub">GATE 2</text>
+  <text x="740" y="108" text-anchor="end" fill="#ffb703" class="sub">PreFlightPool (2 workers)</text>
+  <text x="486" y="134" fill="#f3f4ff" class="cardH">QuickJS-WASM 65-Tick Sim</text>
+  <text x="486" y="154" fill="#a9b4ce" class="sub">• 5 warm-up + 15 aligned idle fairness</text>
+  <text x="486" y="170" fill="#a9b4ce" class="sub">• Rejects idle deaths / &gt;25 dmg / &gt;3 pts</text>
+  <text x="486" y="186" fill="#a9b4ce" class="sub">• 45 synthetic-input ticks + cleanup()</text>
+  <text x="486" y="202" fill="#a9b4ce" class="sub">• p95 &lt;= 4ms layer / &lt;= 20ms total stack</text>
+  <text x="486" y="218" fill="#ffb703" class="sub">• Render CtxRecorder &lt;= 1,000 ops / 8ms</text>
+
+  <!-- STAGE 3: ATOMIC COMMIT -->
+  <rect x="784" y="84" width="182" height="148" rx="12" fill="#141a2a" stroke="#77f2cc" stroke-width="2"/>
+  <rect x="794" y="94" width="88" height="20" rx="5" fill="#122b26"/>
+  <text x="838" y="108" text-anchor="middle" fill="#77f2cc" class="sub">LIVE STAGE</text>
+  <text x="796" y="134" fill="#f3f4ff" class="cardH">Atomic Staging</text>
+  <text x="796" y="154" fill="#a9b4ce" class="sub">• sim:stage_batch</text>
+  <text x="796" y="170" fill="#a9b4ce" class="sub">• Tick-boundary clone</text>
+  <text x="796" y="186" fill="#a9b4ce" class="sub">• Save Undo Checkpoint</text>
+  <text x="796" y="202" fill="#a9b4ce" class="sub">• Bump stackRevision</text>
+  <text x="796" y="218" fill="#77f2cc" class="sub">• Broadcast bundle</text>
+
+  <!-- STAGE 4: LIVE DROP -->
+  <rect x="996" y="84" width="180" height="148" rx="12" fill="#1a2614" stroke="#d8fa82" stroke-width="2.5"/>
+  <circle cx="1156" cy="104" r="5" fill="#d8fa82" class="led"/>
+  <rect x="1006" y="94" width="90" height="20" rx="5" fill="#293d15"/>
+  <text x="1051" y="108" text-anchor="middle" fill="#d8fa82" class="sub">LIVE DROP</text>
+  <text x="1008" y="134" fill="#d8fa82" class="cardH">ZERO RELOAD</text>
+  <text x="1008" y="154" fill="#f3f4ff" class="sub">Mutation lands live</text>
+  <text x="1008" y="170" fill="#f3f4ff" class="sub">in every browser at</text>
+  <text x="1008" y="186" fill="#f3f4ff" class="sub">next frame boundary!</text>
+  <text x="1008" y="212" fill="#d8fa82" class="mono">DROP FLASH + SFX</text>
+
+  <!-- GATE 3: AUTO-REPAIR LOOP -->
+  <path d="M 614 232 L 614 286 Q 614 300 600 300 L 122 300 Q 108 300 108 286 L 108 238" fill="none" stroke="#ff6bc1" stroke-width="2.5" class="repair"/>
+  <polygon points="108,233 102,244 114,244" fill="#ff6bc1"/>
+  <path d="M 332 232 L 332 300" fill="none" stroke="#ff6bc1" stroke-width="2" stroke-dasharray="5 5"/>
+
+  <rect x="192" y="274" width="368" height="52" rx="10" fill="#251326" stroke="#ff6bc1" stroke-width="1.5"/>
+  <text x="376" y="295" text-anchor="middle" fill="#ff6bc1" class="mono">GATE 3: SILENT AUTO-REPAIR (UP TO 2 RETRIES)</text>
+  <text x="376" y="313" text-anchor="middle" fill="#e7c7e8" class="sub">Sanitized error in nonce -&gt; generator.repair()</text>
+
+  <!-- QUARANTINE / FIZZLE TRAPDOOR -->
+  <path d="M 690 232 L 690 300 L 742 300" fill="none" stroke="#ff5a00" stroke-width="2" stroke-dasharray="6 4"/>
+  <polygon points="746,300 736,295 736,305" fill="#ff5a00"/>
+  <rect x="750" y="274" width="426" height="52" rx="10" fill="#29140e" stroke="#ff5a00" stroke-width="1.5"/>
+  <text x="963" y="295" text-anchor="middle" fill="#ff5a00" class="mono">FAIL-SAFE TRAPDOOR: FIZZLE OR QUARANTINE</text>
+  <text x="963" y="313" text-anchor="middle" fill="#f2c4b6" class="sub">Bad code never breaks the room · private turn:fizzled</text>
+</svg>
