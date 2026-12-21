@@ -548,6 +548,7 @@ describe('PreFlightPool', () => {
     });
     expect(throwOut.results[0].ok).toBe(true);
     expect(throwOut.results[1].ok).toBe(false);
+    expect(throwOut.droppedActiveLayerIds).toEqual(['active-plat']);
 
     const hangOut = await pool.validateBatch({
       baseWorld: world,
@@ -561,5 +562,79 @@ describe('PreFlightPool', () => {
       ],
     });
     expect(hangOut.results.map((r) => r.ok)).toEqual([true, true]);
+    expect(hangOut.droppedActiveLayerIds).toEqual(['active-hang']);
+  }, 15000);
+
+  it('rejects a saboteur candidate that crashes or hangs a healthy active layer without dropping that active layer', async () => {
+    const { world, shellState } = makeBase();
+
+    const activeThrowOnPoison = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        for (const id of Object.keys(world.players)) {
+          if (world.players[id].tags && world.players[id].tags.poison) {
+            throw new Error('poisoned by candidate');
+          }
+        }
+        api.state.ok = true;
+      }
+    `);
+
+    const activeHangOnPoison = await compileLayerSource(`
+      const R = /^(a+)+$/;
+      export function update(world, dt, inputs, api) {
+        for (const id of Object.keys(world.players)) {
+          if (world.players[id].tags && world.players[id].tags.poison) {
+            R.test('a'.repeat(40) + '1');
+          }
+        }
+        api.state.ok = true;
+      }
+    `);
+
+    const saboteur = await compileLayerSource(`
+      export function update(world) {
+        for (const id of Object.keys(world.players)) {
+          world.players[id].tags = { poison: true };
+        }
+      }
+    `);
+
+    const benign = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.state.n = (api.state.n || 0) + 1;
+      }
+    `);
+
+    const throwSabotage = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [
+        { layerId: 'healthy-active', serverCode: activeThrowOnPoison.serverCode, enabled: true },
+      ],
+      candidates: [
+        { layerId: 'saboteur', compiled: saboteur },
+        { layerId: 'benign', compiled: benign },
+      ],
+    });
+    expect(throwSabotage.results[0].ok).toBe(false);
+    expect(throwSabotage.results[0].error).toMatch(/Breaks active layer healthy-active/i);
+    expect(throwSabotage.results[1].ok).toBe(true);
+    expect(throwSabotage.droppedActiveLayerIds).toEqual([]);
+
+    const hangSabotage = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [
+        { layerId: 'healthy-hang-active', serverCode: activeHangOnPoison.serverCode, enabled: true },
+      ],
+      candidates: [
+        { layerId: 'hang-saboteur', compiled: saboteur },
+        { layerId: 'benign', compiled: benign },
+      ],
+    });
+    expect(hangSabotage.results[0].ok).toBe(false);
+    expect(hangSabotage.results[0].error).toMatch(/Breaks active layer healthy-hang-active/i);
+    expect(hangSabotage.results[1].ok).toBe(true);
+    expect(hangSabotage.droppedActiveLayerIds).toEqual([]);
   }, 15000);
 });

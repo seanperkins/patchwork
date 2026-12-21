@@ -3,14 +3,18 @@ import { fileURLToPath } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import esbuild from 'esbuild';
 import { CAPS, type ShellSimState, type World } from '@patchwork/shared';
-import type {
-  PreFlightActiveLayer,
-  PreFlightBatchRequest,
-  PreFlightBatchResponse,
-  PreFlightCandidateResult,
-  PreFlightWorkerData,
-  PreFlightWorkerReplyMsg,
-  PreFlightWorkerRequestMsg,
+import {
+  PREFLIGHT_PHASE_BASELINE,
+  PREFLIGHT_PHASE_STACKED_SYNTHETIC,
+  PREFLIGHT_SAB_ACTIVE_IDX,
+  PREFLIGHT_SAB_PHASE,
+  type PreFlightActiveLayer,
+  type PreFlightBatchRequest,
+  type PreFlightBatchResponse,
+  type PreFlightCandidateResult,
+  type PreFlightWorkerData,
+  type PreFlightWorkerReplyMsg,
+  type PreFlightWorkerRequestMsg,
 } from './preFlightWorker.js';
 
 interface QueuedJob {
@@ -20,6 +24,12 @@ interface QueuedJob {
   acceptedBaseline: { world: World; shellState: ShellSimState };
   hasAcceptedBaseline: boolean;
   acceptedLayers: PreFlightActiveLayer[];
+  droppedActiveLayerIds: string[];
+  pendingBaselineProbe: {
+    culpritLayerId: string;
+    reason: string;
+    includeSynthetic: boolean;
+  } | null;
   nextIndex: number;
   runningIndex: number;
   resolve: (res: PreFlightBatchResponse) => void;
@@ -98,10 +108,44 @@ export class PreFlightPool {
     }, CANDIDATE_WALL_TIMEOUT_MS);
   }
 
+  private dropActiveLayer(job: QueuedJob, layerId: string): boolean {
+    const dropIdx = job.acceptedLayers.findIndex((l) => l.layerId === layerId);
+    if (dropIdx < 0) return false;
+    job.acceptedLayers.splice(dropIdx, 1);
+    if (!job.droppedActiveLayerIds.includes(layerId)) {
+      job.droppedActiveLayerIds.push(layerId);
+    }
+    return true;
+  }
+
+  private failCurrentCandidate(job: QueuedJob, reason: string): void {
+    const failedIdx = Math.min(
+      Math.max(job.nextIndex, job.runningIndex),
+      job.req.candidates.length - 1,
+    );
+    const failedCand = job.req.candidates[failedIdx];
+    if (failedCand && !job.results[failedIdx]) {
+      job.results[failedIdx] = {
+        layerId: failedCand.layerId,
+        ok: false,
+        error: reason,
+      };
+    }
+    job.nextIndex = failedIdx + 1;
+    job.runningIndex = job.nextIndex;
+
+    if (job.nextIndex < job.req.candidates.length) {
+      this.queue.unshift(job);
+    } else {
+      this.finishJob(job);
+    }
+  }
+
   private createSlot(): WorkerSlot {
-    const activeSabBuf = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT);
+    const activeSabBuf = new SharedArrayBuffer(2 * Int32Array.BYTES_PER_ELEMENT);
     const activeSab = new Int32Array(activeSabBuf);
-    Atomics.store(activeSab, 0, -1);
+    Atomics.store(activeSab, PREFLIGHT_SAB_ACTIVE_IDX, -1);
+    Atomics.store(activeSab, PREFLIGHT_SAB_PHASE, PREFLIGHT_PHASE_BASELINE);
     const worker = spawnPreFlightWorker({ activeSab: activeSabBuf });
     const slot: WorkerSlot = {
       worker,
@@ -122,9 +166,29 @@ export class PreFlightPool {
           break;
         }
         case 'active_layer_dropped': {
-          const dropIdx = job.acceptedLayers.findIndex((l) => l.layerId === msg.layerId);
-          if (dropIdx >= 0) job.acceptedLayers.splice(dropIdx, 1);
+          this.dropActiveLayer(job, msg.layerId);
           this.armCandidateTimer(slot, job);
+          break;
+        }
+        case 'probe_baseline_result': {
+          if (slot.timeoutHandle) {
+            clearTimeout(slot.timeoutHandle);
+            slot.timeoutHandle = null;
+          }
+          slot.currentJob = null;
+          const probe = job.pendingBaselineProbe;
+          job.pendingBaselineProbe = null;
+          if (!msg.ok && msg.faultedActiveLayerId && this.dropActiveLayer(job, msg.faultedActiveLayerId)) {
+            this.queue.unshift(job);
+          } else if (probe) {
+            this.failCurrentCandidate(
+              job,
+              `Breaks active layer ${probe.culpritLayerId}: ${probe.reason}`,
+            );
+          } else {
+            this.queue.unshift(job);
+          }
+          this.drainQueue();
           break;
         }
         case 'candidate_result': {
@@ -162,6 +226,7 @@ export class PreFlightPool {
             slot,
             msg.error || 'Pre-flight worker fatal error',
             msg.faultedActiveLayerId,
+            msg.faultedPhase,
           );
           break;
         }
@@ -195,13 +260,17 @@ export class PreFlightPool {
           error: 'Pre-flight candidate did not complete',
         },
     );
-    job.resolve({ results: finalResults });
+    job.resolve({
+      results: finalResults,
+      droppedActiveLayerIds: [...job.droppedActiveLayerIds],
+    });
   }
 
   private handleWorkerFault(
     slot: WorkerSlot,
     reason: string,
     explicitActiveLayerId?: string,
+    explicitPhase?: number,
   ): void {
     if (slot.timeoutHandle) {
       clearTimeout(slot.timeoutHandle);
@@ -210,7 +279,8 @@ export class PreFlightPool {
     const job = slot.currentJob;
     slot.currentJob = null;
 
-    const activeCulpritIdx = Atomics.load(slot.activeSab, 0);
+    const activeCulpritIdx = Atomics.load(slot.activeSab, PREFLIGHT_SAB_ACTIVE_IDX);
+    const phase = explicitPhase ?? Atomics.load(slot.activeSab, PREFLIGHT_SAB_PHASE);
     const culpritLayerId =
       explicitActiveLayerId ??
       (activeCulpritIdx >= 0 ? slot.sabIndexToLayerId[activeCulpritIdx] : undefined);
@@ -220,33 +290,32 @@ export class PreFlightPool {
     void slot.worker.terminate();
 
     if (job && !this.terminated) {
-      const culpritDropIdx = culpritLayerId
-        ? job.acceptedLayers.findIndex((l) => l.layerId === culpritLayerId)
-        : -1;
-      if (culpritDropIdx >= 0) {
-        job.acceptedLayers.splice(culpritDropIdx, 1);
-        this.queue.unshift(job);
-      } else {
-        const failedIdx = Math.min(
-          Math.max(job.nextIndex, job.runningIndex),
-          job.req.candidates.length - 1,
-        );
-        const failedCand = job.req.candidates[failedIdx];
-        if (failedCand && !job.results[failedIdx]) {
-          job.results[failedIdx] = {
-            layerId: failedCand.layerId,
-            ok: false,
-            error: reason,
-          };
-        }
-        job.nextIndex = failedIdx + 1;
-        job.runningIndex = job.nextIndex;
-
-        if (job.nextIndex < job.req.candidates.length) {
+      if (job.pendingBaselineProbe) {
+        const probe = job.pendingBaselineProbe;
+        job.pendingBaselineProbe = null;
+        const dropId = culpritLayerId ?? probe.culpritLayerId;
+        if (this.dropActiveLayer(job, dropId)) {
           this.queue.unshift(job);
         } else {
-          this.finishJob(job);
+          this.failCurrentCandidate(
+            job,
+            `Breaks active layer ${probe.culpritLayerId}: ${probe.reason}`,
+          );
         }
+      } else if (culpritLayerId && job.acceptedLayers.some((l) => l.layerId === culpritLayerId)) {
+        if (phase === PREFLIGHT_PHASE_BASELINE) {
+          this.dropActiveLayer(job, culpritLayerId);
+          this.queue.unshift(job);
+        } else {
+          job.pendingBaselineProbe = {
+            culpritLayerId,
+            reason,
+            includeSynthetic: phase === PREFLIGHT_PHASE_STACKED_SYNTHETIC,
+          };
+          this.queue.unshift(job);
+        }
+      } else {
+        this.failCurrentCandidate(job, reason);
       }
     }
 
@@ -256,17 +325,23 @@ export class PreFlightPool {
   }
 
   private dispatchToSlot(slot: WorkerSlot, job: QueuedJob): void {
-    Atomics.store(slot.activeSab, 0, -1);
+    Atomics.store(slot.activeSab, PREFLIGHT_SAB_ACTIVE_IDX, -1);
+    Atomics.store(slot.activeSab, PREFLIGHT_SAB_PHASE, PREFLIGHT_PHASE_BASELINE);
     slot.sabIndexToLayerId = job.acceptedLayers.map((l) => l.layerId);
     slot.currentJob = job;
     job.runningIndex = job.nextIndex;
     this.armCandidateTimer(slot, job);
 
-    const remainingCandidates = job.req.candidates.slice(job.nextIndex);
+    const remainingCandidates = job.pendingBaselineProbe
+      ? []
+      : job.req.candidates.slice(job.nextIndex);
     const msg: PreFlightWorkerRequestMsg = {
       jobId: job.jobId,
       startIndex: job.nextIndex,
       alreadyNormalized: job.hasAcceptedBaseline,
+      probeBaselineOnly: job.pendingBaselineProbe
+        ? { includeSynthetic: job.pendingBaselineProbe.includeSynthetic }
+        : undefined,
       req: {
         baseWorld: job.acceptedBaseline.world,
         baseShellState: job.acceptedBaseline.shellState,
@@ -297,7 +372,7 @@ export class PreFlightPool {
       return Promise.reject(new Error('PreFlightPool has been terminated'));
     }
     if (req.candidates.length === 0) {
-      return Promise.resolve({ results: [] });
+      return Promise.resolve({ results: [], droppedActiveLayerIds: [] });
     }
 
     return new Promise<PreFlightBatchResponse>((resolve, reject) => {
@@ -311,6 +386,8 @@ export class PreFlightPool {
         },
         hasAcceptedBaseline: false,
         acceptedLayers: req.activeLayers.filter((l) => l.enabled).map((l) => ({ ...l })),
+        droppedActiveLayerIds: [],
+        pendingBaselineProbe: null,
         nextIndex: 0,
         runningIndex: 0,
         resolve,
