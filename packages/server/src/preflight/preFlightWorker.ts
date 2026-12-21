@@ -382,9 +382,11 @@ function runSingleTick(
         cues,
       );
       const elapsed = performance.now() - t0;
-      if (layer.layerId === candidateId) candMs += elapsed;
+      if (isCandidate) {
+        candMs += elapsed;
+        if (rec.capExceeded) capExceeded = true;
+      }
       if (before && stats) recordFairnessStep(stats, before, sim.world);
-      if (rec.capExceeded) capExceeded = true;
       if (!rec.ok) {
         return {
           ok: false,
@@ -452,9 +454,11 @@ function runSingleTick(
         cues,
       );
       const elapsed = performance.now() - t0;
-      if (layer.layerId === candidateId) candMs += elapsed;
+      if (isCandidate) {
+        candMs += elapsed;
+        if (rec.capExceeded) capExceeded = true;
+      }
       if (before && stats) recordFairnessStep(stats, before, sim.world);
-      if (rec.capExceeded) capExceeded = true;
       if (!rec.ok) {
         return {
           ok: false,

@@ -636,5 +636,109 @@ describe('PreFlightPool', () => {
     expect(hangSabotage.results[0].error).toMatch(/Breaks active layer healthy-hang-active/i);
     expect(hangSabotage.results[1].ok).toBe(true);
     expect(hangSabotage.droppedActiveLayerIds).toEqual([]);
+
+    const bossWorld = makeBase();
+    bossWorld.world.entities.push({
+      id: 'boss-1',
+      kind: 'boss',
+      ownerId: 'boss-layer',
+      x: 400,
+      y: 300,
+      vx: 0,
+      vy: 0,
+      r: 20,
+      angle: 0,
+      color: '#ef4444',
+      solid: false,
+      ttl: null,
+      data: {},
+    });
+    const bossReader = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        const b = world.entities.find((e) => e.kind === 'boss');
+        api.state.bx = b.x;
+      }
+    `);
+    const delayedKiller = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.state.seen = (api.state.seen || 0) + 1;
+        if (api.state.seen >= 25) {
+          for (const e of world.entities) {
+            if (e.kind === 'boss') api.despawn(e.id);
+          }
+        }
+      }
+    `);
+
+    const delayedSabotage = await pool.validateBatch({
+      baseWorld: bossWorld.world,
+      baseShellState: bossWorld.shellState,
+      activeLayers: [
+        { layerId: 'boss-layer', serverCode: bossReader.serverCode, enabled: true },
+      ],
+      candidates: [
+        { layerId: 'delayed-killer', compiled: delayedKiller },
+        { layerId: 'benign-after-delayed', compiled: benign },
+      ],
+    });
+    expect(delayedSabotage.results[0].ok).toBe(false);
+    expect(delayedSabotage.results[0].error).toMatch(/Breaks active layer boss-layer/i);
+    expect(delayedSabotage.results[1].ok).toBe(true);
+    expect(delayedSabotage.droppedActiveLayerIds).toEqual([]);
   }, 15000);
+
+  it('charges entity capExceeded only to the candidate so a full-room active spawner does not block non-spawning drops', async () => {
+    const { world, shellState } = makeBase();
+    for (let i = 0; i < 150; i++) {
+      world.entities.push({
+        id: `coin-${i}`,
+        kind: 'coin',
+        ownerId: 'coin-spawner',
+        x: 50 + (i % 15) * 40,
+        y: 50 + Math.floor(i / 15) * 40,
+        vx: 0,
+        vy: 0,
+        r: 6,
+        angle: 0,
+        color: '#facc15',
+        solid: false,
+        ttl: null,
+        data: {},
+      });
+    }
+
+    const activeSpawner = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        if (world.tick % 2 === 0) {
+          api.spawn({ kind: 'coin', x: 300, y: 300, r: 6, color: '#facc15' });
+        }
+      }
+    `);
+    const nonSpawner = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.state.n = (api.state.n || 0) + 1;
+      }
+    `);
+    const candSpawner = await compileLayerSource(`
+      export function update(world, dt, inputs, api) {
+        api.spawn({ kind: 'gem', x: 400, y: 300, r: 8, color: '#38bdf8' });
+      }
+    `);
+
+    const out = await pool.validateBatch({
+      baseWorld: world,
+      baseShellState: shellState,
+      activeLayers: [
+        { layerId: 'coin-spawner', serverCode: activeSpawner.serverCode, enabled: true },
+      ],
+      candidates: [
+        { layerId: 'non-spawner', compiled: nonSpawner },
+        { layerId: 'cand-spawner', compiled: candSpawner },
+      ],
+    });
+    expect(out.results[0].ok).toBe(true);
+    expect(out.results[1].ok).toBe(false);
+    expect(out.results[1].error).toMatch(/cap exceeded/i);
+    expect(out.droppedActiveLayerIds).toEqual([]);
+  });
 });
