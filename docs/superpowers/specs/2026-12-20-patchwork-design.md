@@ -1,7 +1,7 @@
 # Patchwork — v1 Design Spec
 
-**Date:** 2026-12-20 (Rev 3)
-**Status:** Draft (Round 3 spec debate)
+**Date:** 2026-12-20 (Rev 4)
+**Status:** Draft (Verification pass)
 **Repo:** `/Users/sean/sites/chaos-code`
 
 ## 1. Goal & Concept
@@ -162,11 +162,11 @@ export interface World {
 | `world.surfaces.length` | 64 | `api.addSurface()` drops excess + sets `capExceeded` flag (fails Gate 2) |
 | `world.hud.length` | 12 (max 2/layer) | Per-layer quota + oldest-eviction beyond 12 |
 | Serialized `world` state | 64 KB UTF-8 bytes | Pre-flight rejects; runtime quarantines offending layer |
-| Dynamic `world:tick` wire packet | 16 KB target / 32 KB hard cap | Quantized entity tuples + per-client static revision tracking + Gate 2 wire-size check; if an edge tick still exceeds 32 KB, non-essential `entity.data` is trimmed on the wire (never freezes room) |
-| Layer source length | 16 KB UTF-8 bytes | `LayerCompiler` rejects |
+| Dynamic `world:tick` wire packet | 16 KB target / 32 KB hard cap | Quantized entity tuples + per-client static revision tracking + Gate 2 wire-size check; oversize backpressure deltas or epoch jumps upgrade automatically to reliable `world:keyframe` (`<= 96 KB`) |
+| Layer source length | 16 KB UTF-8 bytes | `LayerCompiler` rejects; stack admission also enforces total serialized export envelope `<= 1 MB` |
 | Prompt length | 240 chars | Server trims & validates |
-| WebSocket frame (`maxPayload`) | 512 KB | Configured on `ws.WebSocketServer` |
-| `.patchwork.json` import | 512 KB, `<= 30` layers | Validated before Gate 1 (30 × 16 KB sources + envelope <= 512 KB) |
+| WebSocket frame (`maxPayload`) | 1 MB (`1,048,576` bytes) | Configured on `ws.WebSocketServer` (accommodates worst-case escaped 30-layer exports + envelope) |
+| `.patchwork.json` import | 1 MB, `<= 30` layers | Validated before Gate 1 (guaranteed sufficient for any legal 30 × 16 KB JSON-escaped export) |
 
 ## 5. Turn 0 Seeds (Shared Engine)
 
@@ -236,7 +236,7 @@ Inside QuickJS-WASM, layer hooks receive a serialized `worldView` (with **`playe
 2. **Phase 1 — `beforeMove`:** Inject `worldView` into QuickJS once for the tick and execute each enabled layer's `beforeMove(worldView, dt, inputs, api)` in stack order; reconcile allowed `inputs` edits + `api` commands.
 3. **Phase 2 — Shell Base Physics:** Compute effective arena & player modifiers from `layerMods`; apply default seed movement (skipped per player if any layer set `customMovement: true`), gravity, drag, bounds (`clamp`/`wrap`/`bounce`), surface collisions (`solid`/`bounce`/`hazard` at 20 dmg/s charged to owning layer), player-player bump collisions, entity velocity/TTL integration, and respawn/invulnerability timers. Populate `world.events`.
 4. **Phase 3 — `update`:** Refresh the QuickJS `worldView` after physics and execute each enabled layer's `update(worldView, dt, inputs, api)` in stack order; reconcile allowed mutations + `api` commands + finite check.
-5. **Broadcast:** Serialize dynamic entities as compact quantized tuples (`[id, kind, x, y, vx, vy, r, w, h, color, angle, ownerId, layerId, data]`). Track per-client last-sent revisions (`arenaRev`, `surfacesRev`, `hudRev`, `layerStatesRev`, `pendingDropFlash`) so any socket skipping a tick (`bufferedAmount > 64 KB`) automatically receives every missed static delta and `dropFlash` on its next sent tick (plus a full bounded keyframe after any `timelineEpoch` change).
+5. **Broadcast:** Serialize dynamic entities as compact quantized tuples (`[id, kind, x, y, vx, vy, r, w, h, color, angle, ttl, ownerId, layerId, solid, data]`). Track per-client last-sent revisions (`arenaRev`, `surfacesRev`, `hudRev`, `layerStatesRev`, `pendingDropFlash`) so any socket skipping a tick (`bufferedAmount > 64 KB`) automatically receives every missed static delta and `dropFlash` on its next sent tick. Whenever a client's catch-up delta exceeds `32 KB` or `timelineEpoch` changes, send a reliable **`world:keyframe`** (`<= 96 KB`, bounded above the `64 KB` world cap + envelope) instead of trimming or dropping updates.
 
 ## 7. Prompt Modes, Complete State Machine & Serialization
 
@@ -244,8 +244,10 @@ Inside QuickJS-WASM, layer hooks receive a serialized `worldView` (with **`playe
 
 ### Control Actions (Both Modes)
 - **`layer:toggle` / `layer:remove` during `cooking` or `wave_cooking`:** Applies immediately via the serialized queue and bumps `stackRevision`; any in-flight generation does **not** throw away already-generated code — it re-runs Gate 2 pre-flight against the updated stack before staging.
-- **`room:undo` / `room:reset_round` / `room:import_monster` in any active phase:** Queues behind `committing` if one is in flight; otherwise increments `turnId` + `stackRevision` + `timelineEpoch`, aborts any in-flight generation/cooking job, applies atomically, and transitions cleanly to `plotting` (*Exquisite Corpse*) or `wave_plotting` (*Chaos Code*).
-- **Empty room (`0` connected sockets):** Pauses `SimWorker` ticks and turn timers; if still empty after 60s, destroys the room and terminates `SimWorker`.
+- **`layer:retry` `{ layerId }` (host or author):** Applies to any stored layer (enabled, disabled, or quarantined); re-generates from that layer's stored prompt through Gate 1–3, then stages an atomic replacement (`layerId`, `version + 1`) via the per-room mutation queue in the same stack position (preserving layer order; failures leave the existing layer intact).
+- **`room:undo` / `room:reset_round` in any active phase:** Queues behind `committing` if one is in flight; otherwise increments `turnId` + `stackRevision` + `timelineEpoch`, aborts any in-flight generation/cooking job, applies atomically, and transitions cleanly to `plotting` (*Exquisite Corpse*) or `wave_plotting` (*Chaos Code*).
+- **`room:import_monster` in any active phase:** Validates schema/size and runs Gate 1 + Gate 2 sequential stacking in isolation **first**, *without* canceling any active turn or incrementing counters; only after every imported layer passes does it enqueue an atomic room replacement (then aborting in-flight turns, updating settings, clearing Undo history, and entering `plotting`/`wave_plotting`). On any validation failure, the live room and active cooking turn continue completely untouched.
+- **Empty room (`0` connected sockets):** Waits for any in-flight `committing` batch to settle, then sends `sim:pause` to `SimWorker`; on `sim:paused` ack, `RoomManager` **suspends heartbeat stall checks** and pauses turn timers (preserving mutations, scores, and Undo history across a solo player's refresh). On first reconnect, `RoomManager` sends `sim:resume`, resets `lastProgressMs`, and re-arms the watchdog; if still empty after 60s, destroys the room and terminates `SimWorker`.
 
 ### Mode 1: Exquisite Corpse (`exquisite_corpse`, Round-Robin Spotlight)
 | State | Trigger / Event | Next State & Behavior |
@@ -354,7 +356,7 @@ Every candidate layer (from LLM generation or `room:import_monster`) passes thre
        1. Fork `setupState = structuredClone(acceptedBaseline)`; run `L_i.setup(setupState, api)` (checks no throw, no `capExceeded`, finite state).
        2. Fork `baselineSim = structuredClone(acceptedBaseline)` (existing accepted stack **without** `L_i`, same deterministic PRNG seed) and run **5 warm-up ticks + 15 idle ticks**.
        3. Fork `candidateSim = structuredClone(setupState)` (existing accepted stack **with** `L_i`, same deterministic PRNG seed) and run **5 warm-up ticks** + **15 aligned idle-fairness ticks** (zero input, including `setup` effects -> reject if net new deaths `> 0`, net idle damage `> 25`, or net idle score `> 3` compared to `baselineSim`) + **45 synthetic-input ticks** (moving, jumping, actions, collisions).
-       4. Timing & wire limits (clock starts **after** worker/context boot; timers include QuickJS marshal + hook execution): incremental `L_i` hook cost `p95 <= 4ms`, **total stacked tick budget `p95 <= 20ms`**, single-call QuickJS interrupt `50ms`, total `L_i` pre-flight budget **500ms**, `world` UTF-8 bytes `<= 64 KB`, serialized `world:tick` wire packet `<= 32 KB`, `capExceeded === false`.
+       4. Timing & wire limits (clock starts **after** worker/context boot; timers include QuickJS marshal + hook execution): incremental `L_i` hook cost `p95 <= 4ms`, **total stacked tick budget `p95 <= 20ms`**, single-call QuickJS interrupt `50ms`, cumulative **`L_i`-only** hook budget **500ms** (with a separate **3s** overall wall-clock job timeout so a 20ms stacked run doesn't falsely trip `L_i`'s 500ms budget), `world` UTF-8 bytes `<= 64 KB`, serialized `world:tick` wire packet `<= 32 KB`, `capExceeded === false`.
        5. **Render pre-flight:** Evaluate `renderTestCode` inside QuickJS-WASM and invoke `L_i.renderBg` and `L_i.render` (if present) against `CtxRecorder` on `candidateSim.world` -> must not throw, `<= 1,000` draw ops, `<= 8ms`, finite draw coordinates.
        6. Fork `cleanupState = structuredClone(candidateSim)` and run `L_i.cleanup(cleanupState, api)` -> must not throw.
        7. On pass: advance `acceptedBaseline = setupState` (post-`setup` only, uncontaminated by synthetic ticks or `cleanup`!) for `L_{i+1}`. On failure: `acceptedBaseline` remains intact for `L_{i+1}`.
@@ -366,12 +368,16 @@ Every candidate layer (from LLM generation or `room:import_monster`) passes thre
 
 ### Atomic Live Commit & Client Swap
 1. **Live staging in `SimWorker`:** Once a single turn or Chaos Code wave passes pre-flight, `RoomManager` enters `committing` and sends `sim:stage_batch` (with immutable batch/layer IDs) to `SimWorker`. At the next tick boundary, `SimWorker` clones current live `world` + `shellState`, runs `setup()` for every layer in the batch, verifies live caps, and either commits atomically (replying `sim:batch_committed` with pre-batch Checkpoint, `effectiveTick`, and new `stackRevision`) or discards cleanly (replying `sim:batch_failed`).
-2. **Broadcast:** Only on `sim:batch_committed` does `RoomManager` push the Checkpoint onto the **10-entry Undo ring buffer**, broadcast `layer:bundle` payloads (with `title: "Secret Mutation"` and no `prompt` while `revealed === false`), and broadcast a reliable **`layer:manifest`** (`{ stackRevision, timelineEpoch, effectiveTick, layers, dropFlash }`) so every client knows the complete ordered layer set for `stackRevision` and fires the drop cue once per batch.
-3. **Client sandboxed import & frame-boundary swap:**
-   - Inside the null-origin `<iframe sandbox="allow-scripts">` (`CSP: default-src 'none'; script-src 'unsafe-inline' blob: data:; worker-src blob: data:; img-src data: blob:; connect-src 'none';`), the Render Worker encodes `clientCode` via UTF-8-safe base64 (`TextEncoder` -> binary string -> `btoa`) and imports `import('data:text/javascript;base64,' + b64)` tagged with `(connectionId, stackRevision, layerId, version)`. The parent `message` listener strictly verifies `event.source === sandboxIframe.contentWindow`.
+2. **Unified Revision Publisher (every stack change):** Every operation that mutates the stack or timeline (`sim:batch_committed`, `layer:toggle`, `layer:retry`, `layer:remove`, `room:undo`, `room:reset_round`, `room:import_monster`, `room:recovered`) goes through one revision publisher that broadcasts:
+   - Any required `layer:bundle` payloads (including newly added, retried, imported, or Undo-restored layers whose code clients may have dropped, with `title: "Secret Mutation"` and no `prompt` while `revealed === false`),
+   - A reliable **`layer:manifest`** (`{ stackRevision, timelineEpoch, effectiveTick, layers, settings?, dropFlash? }` — carrying `settings` on Import and `dropFlash` **only** on live turn/wave drops), and
+   - A reliable **`world:keyframe`** on any `timelineEpoch` jump (Undo, Reset, Import, Recovery).
+3. **Client sandboxed import, supervisor timeout & frame-boundary swap:**
+   - Inside the null-origin `<iframe sandbox="allow-scripts">` (`CSP: default-src 'none'; script-src 'unsafe-inline' blob: data:; worker-src blob: data:; img-src data: blob:; connect-src 'none';`), the **iframe supervisor** (running in the iframe outside the Render Worker) manages the Render Worker lifecycle and encodes `clientCode` via UTF-8-safe base64 (`TextEncoder` -> binary string -> `btoa`) for `import('data:text/javascript;base64,' + b64)` tagged with `(connectionId, stackRevision, layerId, version)`. The parent SPA `message` listener strictly verifies `event.source === sandboxIframe.contentWindow`.
+   - **External import deadline:** The iframe supervisor owns a `1.5s` import watchdog *outside* the Render Worker so a synchronous infinite loop during top-level module evaluation cannot hang the fallback. On import timeout, the supervisor reads the last `layer_start { phase: 'import' }` marker, terminates and recreates the Render Worker, quarantines that `(layerId, version)`, notifies the parent (`layer:client_error`), and retries remaining healthy modules (bounded to 2 retries, then base shell rendering).
    - After every `await import`, stale results from an older `connectionId` or superseded `stackRevision` are discarded; stale render replies for older `stackRevision`/frames are suppressed.
-   - Once all enabled modules for the target `stackRevision` finish loading (or after a `1.5s` fallback timeout so slow/broken modules never stall gameplay), the Render Worker swaps the complete ordered renderer set atomically at the next animation frame boundary whose snapshot matches `stackRevision`!
-   - On any `timelineEpoch` change (Undo, Reset Round, Import, Recovery), the client flushes its interpolation buffer immediately and the server sends a full bounded keyframe.
+   - Once all healthy enabled modules for the target `stackRevision` finish loading, the Render Worker swaps the complete ordered renderer set atomically at the next animation frame boundary whose snapshot matches `stackRevision`.
+   - On any `timelineEpoch` change (`world:keyframe`), the client flushes its interpolation buffer immediately so avatars snap cleanly without lerping across timeline jumps.
 
 ### Checkpoints, Undo, Lifecycle & Portable Export/Import
 - **Checkpoint:** `{ checkpointId, stackRevision, batchId, world, shellState, layerStackSnapshot }`.
@@ -382,14 +388,14 @@ Every candidate layer (from LLM generation or `room:import_monster`) passes thre
   - `room:reset_round`: clears the Undo checkpoint stack -> disables all layers in reverse order -> rebuilds Turn 0 seed preserving live connected + held players (reset positions, `hp=100`, `score=0`, `invulnTimer=1.5`, shuffled player key order) -> enables all previously enabled layers in stack order (`setup()` once each) -> bumps `stackRevision` and `timelineEpoch`.
 - **Export / Import Monster (`.patchwork.json`, `schemaVersion: 1`):**
   - Host requests `room:export_monster` -> server replies privately with `room:monster_exported { snapshot: { schemaVersion: 1, seed, settings, layers: [{ title, summary, prompt, source, enabled }] } }`.
-  - Host submits `room:import_monster { snapshot }` -> server validates schema & serialized size (`<= 512 KB`, `<= 30` total layers, each `source <= 16 KB`), runs Gate 1 + Gate 2 sequential stacking in isolation on a fresh seed world; only if all layers pass does `SimWorker` atomically swap into a fresh round with current connected + held players and **clear the Undo checkpoint stack** (preventing Undo from restoring a pre-import world into new settings; leaving the live room completely intact on any failure).
+  - Host submits `room:import_monster { snapshot }` -> server validates schema & serialized size (`<= 1 MB`, `<= 30` total layers, each `source <= 16 KB`) and runs Gate 1 + Gate 2 sequential stacking in isolation on a fresh seed world *without* disturbing the live room; only if all layers pass does it enter the room queue, abort in-flight turns, swap `SimWorker` into a fresh round with current connected + held players, clear the Undo checkpoint stack, and publish via the unified revision publisher (`layer:bundle`s + `layer:manifest` with updated `settings` + `world:keyframe`). On any failure, the live room and any active cooking turn stay completely untouched.
 
 ### Runtime Watchdog & Recovery (Server + Client)
 - **Server `SharedArrayBuffer` (`Int32Array(4)`, all 4 slots accessed strictly via `Atomics.store`/`Atomics.load`):**
   - `[0] HEARTBEAT_SEQ`: monotonic `Atomics.add(sab, 0, 1)` per tick (main thread compares against `lastSeq` + `lastProgressMs` — no Int32 timestamp overflow).
   - `[1] ACTIVE_LAYER_IDX`: mapped via an immutable pre-dispatch table covering both active stack indices (`0..29`) and staged `sim:stage_batch` setup indices (`100..129`); set before every `setup`/`beforeMove`/`update`/`cleanup` call and `-1` immediately after.
   - `[2] ACTIVE_HOOK_CODE`: `0=none, 1=setup, 2=beforeMove, 3=update, 4=cleanup`.
-  - `[3] WORKER_READY`: `0` during boot/compile, `1` once tick loop starts; 250ms stall watchdog arms **only** when `WORKER_READY === 1` (separate 3s boot timeout).
+  - `[3] WORKER_READY`: `0` during boot/compile or acknowledged empty-room pause (`sim:paused`), `1` while ticking; 250ms stall watchdog arms **only** when `WORKER_READY === 1` and resets `lastProgressMs` on `sim:resume` (separate 3s boot timeout).
 - **Server fault handling:**
   - Hook throws, emits `NaN`/`Infinity`, exceeds QuickJS `50ms` single-call interrupt, or runs `> 6ms` for 3 consecutive ticks (or triggers a 3-tick total stack overrun `> 20ms`, quarantining the slowest layer) -> shell immediately quarantines that exact layer (`disable(layerId)` + `status: 'quarantined'`), emits `layer:meta_update` + room banner (*"Turn #N glitched out and was quarantined!"*).
   - If `SimWorker` thread stalls `> 250ms` (or dies unexpectedly), main thread reads `ACTIVE_LAYER_IDX` from SAB:
@@ -401,7 +407,7 @@ Every candidate layer (from LLM generation or `room:import_monster`) passes thre
 
 ## 12. Canonical Wire Protocol (WebSocket JSON)
 
-HTTP WebSocket `upgrade` enforces strict `Origin` allowlist (fail-closed against CSWSH; defaults to localhost/Vite dev origins, configurable via `CHAOS_ALLOWED_ORIGINS`), binds `127.0.0.1` by default (`CHAOS_HOST=0.0.0.0` opt-in for LAN/tunnel play, lobby displays reachable share URL), enforces `maxPayload: 512 * 1024`, per-IP rate limits on room create/join/prompt, and strict `Number.isFinite` + range validation on all numeric inputs (`aimX`, `aimY`, `seq`).
+HTTP WebSocket `upgrade` enforces strict `Origin` allowlist (fail-closed against CSWSH; defaults to localhost/Vite dev origins, configurable via `CHAOS_ALLOWED_ORIGINS`), binds `127.0.0.1` by default (`CHAOS_HOST=0.0.0.0` opt-in for LAN/tunnel play, lobby displays reachable share URL), enforces `maxPayload: 1024 * 1024` (1 MB), per-IP rate limits on room create/join/prompt, and strict `Number.isFinite` + range validation on all numeric inputs (`aimX`, `aimY`, `seq`).
 
 **Client -> Server:**
 - `room:create` `{ playerName, seed, mode, revealMode }`
@@ -429,12 +435,13 @@ HTTP WebSocket `upgrade` enforces strict `Origin` allowlist (fail-closed against
 - `turn:rejected` `{ reason }` *(private to author)*
 - `turn:fizzled` `{ attemptId, layerId?, reason }` *(private to author)*
 - `layer:bundle` `{ stackRevision, layerId, version, order, authorId, authorName, title, enabled, status, revealed, prompt?, clientCode }`
-- `layer:manifest` `{ stackRevision, timelineEpoch, effectiveTick, layers: Array<{ layerId, version, order, enabled, status, revealed }>, dropFlash? }` *(reliable ordered revision manifest)*
+- `layer:manifest` `{ stackRevision, timelineEpoch, effectiveTick, layers: Array<{ layerId, version, order, enabled, status, revealed }>, settings?, dropFlash? }` *(reliable ordered revision manifest sent on every stack/timeline change)*
 - `layer:meta_update` `{ stackRevision, layerId, enabled, status, revealed, prompt?, title?, summary? }`
 - `layer:removed` `{ stackRevision, layerId }`
 - `room:recovered` `{ stackRevision, timelineEpoch, message, quarantinedLayerId? }`
 - `room:monster_exported` `{ snapshot }` *(private to host)*
-- `world:tick` `{ tick, time, stackRevision, timelineEpoch, players, entities, cues, arena?, surfaces?, hud?, layerStates? }` *(30Hz; `cues` = `{ sfx[], particles[], shake?, banners[], dropFlash? }`; static fields sent only when dirty)*
+- `world:keyframe` `{ tick, time, stackRevision, timelineEpoch, world, cues? }` *(reliable full snapshot `<= 96 KB` sent on `timelineEpoch` jumps or whenever a paused socket's catch-up delta exceeds `32 KB`)*
+- `world:tick` `{ tick, time, stackRevision, timelineEpoch, players, entities, cues, arena?, surfaces?, hud?, layerStates? }` *(30Hz; `cues` = `{ sfx[], particles[], shake?, banners[], dropFlash? }`; static fields sent per-client when dirty)*
 - `room:error` `{ message }`
 
 ## 13. Client UX, Mod Stack & Procedural Audio
@@ -458,9 +465,9 @@ HTTP WebSocket `upgrade` enforces strict `Origin` allowlist (fail-closed against
    - `server/watchdog`: older Layer 2 action-triggered infinite loop beneath healthy Layer 4 quarantines **Layer 2** via SAB `ACTIVE_LAYER_IDX` and restores cleanly; stalled second `setup()` during `sim:stage_batch` aborts uncommitted staging without corrupting live stack; respawn cap falls back to seed on repeated failure.
    - `server/mock`: all 10 `MockGenerator` layers pass Gate 1 + Gate 2 cleanly.
 2. **Integration Tests (Vitest + real WS server):**
-   - **Exquisite Corpse:** join -> Secret Drop (`revealed: false`, masked `title`, stripped `clientCode`) -> lockstep swap -> toggle off/on (`cleanup` + `setup` without duplication) -> reveal -> Undo during 15s reconnect grace & across join/leave roster change -> Reset Round (no entity duplication) -> Export/Import `.patchwork.json` (valid succeeds & clears Undo; Import then Undo is a no-op; unsafe fails leaving live room intact; 30-layer full stack including disabled entries triggers `cap_reached`).
+   - **Exquisite Corpse:** join -> Secret Drop (`revealed: false`, masked `title`, stripped `clientCode`) -> lockstep swap -> toggle off/on (`cleanup` + `setup` without duplication) -> reveal -> Undo during 15s reconnect grace & across join/leave roster change (resending restored bundles) -> Reset Round (no entity duplication) -> Export/Import `.patchwork.json` across two existing clients (including near-limit worst-case escaped 30-layer round-trip; valid succeeds, broadcasts bundles/manifest/settings/keyframe & clears Undo; Import then Undo is a no-op; failed import mid-cook leaves live room and active cooking turn untouched; 30-layer full stack including disabled entries triggers `cap_reached`).
    - **Chaos Code:** simultaneous wave -> parallel compile + sequential stacking -> atomic wave drop via `layer:manifest` -> Undo removes entire K-layer wave atomically -> all-fizzled wave returns cleanly to `wave_plotting`; partial-survivor commit at 60s deadline.
-   - **State-machine & resilience:** Skip before `committing` discards late result; Skip after `committing` dispatch is rejected until ack; second live `setup()` failing at capacity aborts batch cleanly (`sim:batch_failed`); slow/paused socket (`bufferedAmount > 64 KB`) still receives missed static surface updates & Undo keyframe; reconnect with `reconnectToken` at 4s preserves host & at 12s (post-10s migration) preserves seat/score without stealing `hostId`; same-name players don't collide; empty room pauses & expires after 60s; cross-origin WS upgrade rejected; `NaN` input rejected.
-   - **Client swap & render hang:** reversed async import completion, retry version override, removal mid-load, and hung middle renderer attributed via `layer_start` marker & terminated cleanly by Render Worker watchdog while shell stays responsive.
+   - **State-machine & resilience:** Skip before `committing` discards late result; Skip after `committing` dispatch is rejected until ack; second live `setup()` failing at capacity aborts batch cleanly (`sim:batch_failed`); solo player refresh/reconnect at 4s pauses & resumes cleanly without triggering SAB stall watchdog (mutation, score & Undo intact); slow/paused socket (`bufferedAmount > 64 KB`) with >32 KB accumulated `layerStates` recovers via reliable `world:keyframe` & missed static updates; reconnect with `reconnectToken` at 4s preserves host & at 12s (post-10s migration) preserves seat/score without stealing `hostId`; same-name players don't collide; empty room pauses & expires after 60s; cross-origin WS upgrade rejected; `NaN` input rejected.
+   - **Client swap & render hang:** reversed async import completion, retry version override, removal mid-load, synchronous hang during module import terminated by external iframe supervisor `1.5s` deadline, and hung middle renderer attributed via `layer_start` marker & terminated cleanly by Render Worker watchdog while shell stays responsive.
 3. **Browser E2E Smoke Test (`agent-browser`):**
    - Launch server (`CHAOS_PROVIDER=mock`) + Vite client, open two browser tabs in the same room, stamp `window.__noReloadToken`, run both a Secret Drop turn and a Chaos Code wave, verify `window.__noReloadToken` persists (zero reload), canvas mutates via null-origin sandboxed renderer, Secret Drop -> Reveal UI updates cleanly, refresh tab reclaims player via `reconnectToken`, and zero console/page errors occur.
